@@ -91,8 +91,6 @@ final class FlowdayTaskReminderScheduler {
         synchronized (STORE_LOCK) {
             SharedPreferences preferences = preferences(context);
             prior = parseArray(preferences.getString(KEY_TASK_REMINDERS, "[]"));
-            // Persist the replacement list before cancelling old alarms. If the
-            // process is killed during scheduling, the boot receiver can restore it.
             if (!preferences.edit().putString(KEY_TASK_REMINDERS, next.toString()).commit()) {
                 throw new IllegalStateException("Could not persist FlowDay task reminder schedule.");
             }
@@ -194,9 +192,6 @@ final class FlowdayTaskReminderScheduler {
                     Log.w(TAG, "Could not update restored reminder time", exception);
                 }
             }
-            // Save the canonical replacement before restoring alarms. Cancel the
-            // old PendingIntents as well, because this method also handles clock,
-            // time-zone, exact-alarm-permission, and app-update broadcasts.
             if (!preferences.edit().putString(KEY_TASK_REMINDERS, future.toString()).commit()) {
                 Log.e(TAG, "Could not persist restored FlowDay reminder schedule");
                 return;
@@ -331,8 +326,6 @@ final class FlowdayTaskReminderScheduler {
         } catch (Exception exception) {
             Log.e(TAG, "Could not show FlowDay task reminder", exception);
         } finally {
-            // AlarmManager alarms are one-shot; do not restore an already-delivered
-            // reminder after reboot. A later app sync will schedule any still-open task.
             removeStoredReminder(context, id);
         }
     }
@@ -381,7 +374,9 @@ final class FlowdayTaskReminderScheduler {
             context, id, taskId, taskDate, scheduledTime, title, body, priority,
             channelId, dueAt, eventId, testOnly
         );
-        PendingIntent confirmPendingIntent = PendingIntent.getBroadcast(context, id, confirmIntent, pendingIntentFlags());
+        PendingIntent confirmPendingIntent = PendingIntent.getBroadcast(
+            context, id ^ 0x20000000, confirmIntent, pendingIntentFlags()
+        );
         return new Notification.Action.Builder(
             Icon.createWithResource(context, R.drawable.ic_stat_flowday),
             "Confirm Task",
@@ -395,7 +390,9 @@ final class FlowdayTaskReminderScheduler {
         stopIntent.setData(Uri.parse("flowday://stop-high-alert/" + id));
         stopIntent.putExtra(EXTRA_NOTIFICATION_ID, id);
         stopIntent.putExtra(EXTRA_EVENT_ID, eventId);
-        PendingIntent stopPendingIntent = PendingIntent.getBroadcast(context, id, stopIntent, pendingIntentFlags());
+        PendingIntent stopPendingIntent = PendingIntent.getBroadcast(
+            context, id ^ 0x60000000, stopIntent, pendingIntentFlags()
+        );
         return new Notification.Action.Builder(
             Icon.createWithResource(context, R.drawable.ic_stat_flowday),
             "Stop",
@@ -439,7 +436,7 @@ final class FlowdayTaskReminderScheduler {
 
     static void cancelDisplayedNotification(Context context, int id) {
         NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager != null) manager.cancel(id);
+        if (manager != null && id > 0) manager.cancel(id);
     }
 
     private static JSONObject normalizeReminder(

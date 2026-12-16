@@ -42,10 +42,11 @@ public final class FlowdayTaskReminderReceiver extends BroadcastReceiver {
             if (saved) {
                 int id = intent.getIntExtra(FlowdayTaskReminderScheduler.EXTRA_NOTIFICATION_ID, -1);
                 FlowdayTaskReminderScheduler.cancelDisplayedNotification(context.getApplicationContext(), id);
-                FlowdayHighPriorityAlarmService.stop(context.getApplicationContext(), intent.getStringExtra(FlowdayTaskReminderScheduler.EXTRA_EVENT_ID));
+                FlowdayHighPriorityAlarmService.stop(
+                    context.getApplicationContext(),
+                    intent.getStringExtra(FlowdayTaskReminderScheduler.EXTRA_EVENT_ID)
+                );
             } else {
-                // Do not dismiss the alert if the durable receipt could not be
-                // written. Leaving it visible gives the user a safe retry path.
                 Log.e(TAG, "Task confirmation was not saved; leaving the notification available to retry.");
             }
         }

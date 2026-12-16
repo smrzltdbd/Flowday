@@ -1,5 +1,6 @@
 package com.flowday.app;
 
+import android.Manifest;
 import android.app.ActivityManager;
 import android.app.AlarmManager;
 import android.app.NotificationManager;
@@ -21,8 +22,12 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 public class FlowdaySettingsPlugin extends Plugin {
     @PluginMethod
     public void getSystemStatus(PluginCall call) {
+        Context context = resolveContext();
+        if (context == null) {
+            call.reject("FlowDay context is unavailable.");
+            return;
+        }
         try {
-            Context context = getContext();
             NotificationManager notifications = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             AlarmManager alarms = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
             PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
@@ -30,11 +35,11 @@ public class FlowdaySettingsPlugin extends Plugin {
 
             boolean notificationEnabled = notifications != null && notifications.areNotificationsEnabled();
             boolean postPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
-                || context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+                || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
             boolean exactAlarmAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
-                || alarms != null && alarms.canScheduleExactAlarms();
+                || (alarms != null && alarms.canScheduleExactAlarms());
             boolean batteryOptimizationIgnored = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
-                || power != null && power.isIgnoringBatteryOptimizations(context.getPackageName());
+                || (power != null && power.isIgnoringBatteryOptimizations(context.getPackageName()));
             boolean backgroundRestricted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                 && activity != null && activity.isBackgroundRestricted();
 
@@ -53,8 +58,12 @@ public class FlowdaySettingsPlugin extends Plugin {
 
     @PluginMethod
     public void openSettings(PluginCall call) {
+        Context context = resolveContext();
+        if (context == null) {
+            call.reject("FlowDay context is unavailable.");
+            return;
+        }
         String section = call.getString("section", "app");
-        Context context = getContext();
         Intent intent;
 
         if ("notifications".equals(section) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -63,7 +72,11 @@ public class FlowdaySettingsPlugin extends Plugin {
             intent.putExtra("app_package", context.getPackageName());
             intent.putExtra("app_uid", context.getApplicationInfo().uid);
         } else if ("battery".equals(section) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + context.getPackageName()));
+            if (intent.resolveActivity(context.getPackageManager()) == null) {
+                intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            }
         } else if ("exactAlarms".equals(section) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
             intent.setData(Uri.parse("package:" + context.getPackageName()));
@@ -72,13 +85,26 @@ public class FlowdaySettingsPlugin extends Plugin {
         }
 
         try {
-            if (intent.resolveActivity(context.getPackageManager()) == null) intent = appDetailsIntent(context);
+            if (intent.resolveActivity(context.getPackageManager()) == null) {
+                intent = appDetailsIntent(context);
+            }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
             call.resolve(new JSObject().put("status", "opened"));
         } catch (Exception exception) {
             call.reject("Unable to open Android settings.", exception);
         }
+    }
+
+    private Context resolveContext() {
+        Context ctx = getContext();
+        if (ctx != null) {
+            return ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        }
+        if (getActivity() != null) {
+            return getActivity().getApplicationContext();
+        }
+        return null;
     }
 
     private Intent appDetailsIntent(Context context) {

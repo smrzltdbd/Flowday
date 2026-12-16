@@ -1,5 +1,6 @@
 package com.flowday.app;
 
+import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.WindowManager;
@@ -17,6 +18,19 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(FlowdayBackgroundNotificationsPlugin.class);
         registerPlugin(FlowdayCalendarPlugin.class);
         super.onCreate(savedInstanceState);
+        showSystemBars();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        showSystemBars();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
         showSystemBars();
     }
 
