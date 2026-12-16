@@ -27,6 +27,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
@@ -42,7 +43,7 @@ import java.util.concurrent.Executors;
 )
 public class FlowdayCalendarPlugin extends Plugin {
     private static final String TAG = "FlowDayCalendar";
-    private static final String CALENDAR_ALIAS = "calendar";
+    public static final String CALENDAR_ALIAS = "calendar";
     private static final String PREFS_NAME = "flowday_device_calendar";
     private static final String KEY_EVENT_MAP = "flowday_event_map_v1";
     private static final long DEFAULT_EVENT_DURATION_MS = 30L * 60L * 1000L;
@@ -50,13 +51,23 @@ public class FlowdayCalendarPlugin extends Plugin {
 
     @PluginMethod
     public void getCalendarStatus(PluginCall call) {
-        call.resolve(calendarStatus(getContext()));
+        Context context = resolveContext();
+        if (context == null) {
+            call.reject("FlowDay context is unavailable.");
+            return;
+        }
+        call.resolve(calendarStatus(context));
     }
 
     @PluginMethod
     public void requestCalendarAccess(PluginCall call) {
-        if (hasCalendarAccess(getContext())) {
-            call.resolve(calendarStatus(getContext()));
+        Context context = resolveContext();
+        if (context == null) {
+            call.reject("FlowDay context is unavailable.");
+            return;
+        }
+        if (hasCalendarAccess(context)) {
+            call.resolve(calendarStatus(context));
             return;
         }
         requestPermissionForAlias(CALENDAR_ALIAS, call, "calendarPermissionCallback");
@@ -64,16 +75,27 @@ public class FlowdayCalendarPlugin extends Plugin {
 
     @PermissionCallback
     private void calendarPermissionCallback(PluginCall call) {
-        call.resolve(calendarStatus(getContext()));
+        Context context = resolveContext();
+        if (context == null) {
+            call.reject("FlowDay context is unavailable.");
+            return;
+        }
+        call.resolve(calendarStatus(context));
     }
 
     @PluginMethod
     public void syncItems(PluginCall call) {
+        Context appContext = resolveContext();
+        if (appContext == null) {
+            call.reject("FlowDay context is unavailable.");
+            return;
+        }
         JSArray source = call.getArray("items");
         final JSArray items = source == null ? new JSArray() : source;
         worker.execute(() -> {
             try {
-                call.resolve(syncCalendarItems(getContext().getApplicationContext(), items));
+                JSObject result = syncCalendarItems(appContext, items);
+                call.resolve(result);
             } catch (Exception exception) {
                 Log.e(TAG, "Calendar sync failed", exception);
                 call.reject("FlowDay could not sync the device calendar.", exception);
@@ -87,8 +109,21 @@ public class FlowdayCalendarPlugin extends Plugin {
         super.handleOnDestroy();
     }
 
+    private Context resolveContext() {
+        Context ctx = getContext();
+        if (ctx != null) {
+            return ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        }
+        if (getActivity() != null) {
+            return getActivity().getApplicationContext();
+        }
+        return null;
+    }
+
     private boolean hasCalendarAccess(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return true;
+        }
         return context.checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
             && context.checkSelfPermission(Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED;
     }
@@ -142,12 +177,19 @@ public class FlowdayCalendarPlugin extends Plugin {
             return new JSObject().put("status", state == PermissionState.DENIED ? "denied" : "needs-permission");
         }
         CalendarChoice calendar = chooseWritableCalendar(context);
-        if (calendar == null) return new JSObject().put("status", "fallback").put("detail", "No writable device calendar is available.");
+        if (calendar == null) {
+            return new JSObject()
+                .put("status", "fallback")
+                .put("detail", "No writable device calendar is available.");
+        }
 
         SharedPreferences preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         JSONObject previous;
-        try { previous = new JSONObject(preferences.getString(KEY_EVENT_MAP, "{}")); }
-        catch (JSONException exception) { previous = new JSONObject(); }
+        try {
+            previous = new JSONObject(preferences.getString(KEY_EVENT_MAP, "{}"));
+        } catch (JSONException exception) {
+            previous = new JSONObject();
+        }
 
         ContentResolver resolver = context.getContentResolver();
         JSONObject next = new JSONObject();
@@ -163,7 +205,9 @@ public class FlowdayCalendarPlugin extends Plugin {
             String key = item.optString("key", "").trim();
             String title = item.optString("title", "FlowDay item").trim();
             long startAt = item.optLong("startAt", 0L);
-            if (key.isEmpty() || title.isEmpty() || startAt <= now || !requestedKeys.add(key)) continue;
+            if (key.isEmpty() || title.isEmpty() || startAt <= now || !requestedKeys.add(key)) {
+                continue;
+            }
             long priorEventId = previous.optLong(key, 0L);
             try {
                 ContentValues values = eventValues(context, calendar.id, item, key, title, startAt);
@@ -171,7 +215,9 @@ public class FlowdayCalendarPlugin extends Plugin {
                 if (eventId > 0L) {
                     Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId);
                     int updated = resolver.update(eventUri, values, null, null);
-                    if (updated == 0) eventId = 0L;
+                    if (updated == 0) {
+                        eventId = 0L;
+                    }
                 }
                 if (eventId <= 0L) {
                     Uri inserted = resolver.insert(CalendarContract.Events.CONTENT_URI, values);
@@ -192,17 +238,16 @@ public class FlowdayCalendarPlugin extends Plugin {
         }
 
         // Delete only events whose IDs were stored by FlowDay, never unrelated calendar data.
-        for (int index = 0; index < previous.length(); index++) {
-            String key = previous.names() == null ? null : previous.names().optString(index, null);
+        Iterator<String> keys = previous.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
             if (key == null || requestedKeys.contains(key)) continue;
             long eventId = previous.optLong(key, 0L);
             if (eventId <= 0L) continue;
             try {
                 Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId);
-                int deleted = resolver.delete(eventUri, null, null);
-                if (deleted > 0) removed++;
-                else if (deleted == 0) removed++;
-                else { partial = true; next.put(key, eventId); }
+                resolver.delete(eventUri, null, null);
+                removed++;
             } catch (Exception exception) {
                 partial = true;
                 next.put(key, eventId);
@@ -226,7 +271,14 @@ public class FlowdayCalendarPlugin extends Plugin {
             .put("detail", detail);
     }
 
-    private ContentValues eventValues(Context context, long calendarId, JSONObject item, String key, String title, long startAt) {
+    private ContentValues eventValues(
+        Context context,
+        long calendarId,
+        JSONObject item,
+        String key,
+        String title,
+        long startAt
+    ) {
         String description = item.optString("description", "").trim();
         if (!description.isEmpty()) description += "\n";
         description += "Synced from FlowDay · 30-minute default length.";
@@ -286,7 +338,9 @@ public class FlowdayCalendarPlugin extends Plugin {
                 String name = nameColumn >= 0 ? cursor.getString(nameColumn) : null;
                 CalendarChoice candidate = new CalendarChoice(cursor.getLong(idColumn), name, primary);
                 candidate.visibleCalendarCount = visibleCount;
-                if (selected == null || (candidate.primary && !selected.primary)) selected = candidate;
+                if (selected == null || (candidate.primary && !selected.primary)) {
+                    selected = candidate;
+                }
             }
             if (selected != null) selected.visibleCalendarCount = visibleCount;
             return selected;
