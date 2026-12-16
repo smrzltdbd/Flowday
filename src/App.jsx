@@ -8,6 +8,8 @@ import Settings from './components/Settings.jsx';
 import BrandLogo from './components/BrandLogo.jsx';
 import { CalendarSheet, EveningSheet, TaskFormSheet } from './components/Sheets.jsx';
 import { useAppState } from './lib/store.js';
+import { buildFlowdayCalendarEntries, isFlowdayCalendarSyncAvailable, syncFlowdayToDeviceCalendar } from './lib/deviceCalendar.js';
+import { readDeviceCapabilities } from './lib/deviceCapabilities.js';
 import { fmtDateLong, fmtTime, normalizePriority, officeWakeUpApplies, todayStr } from './lib/engine.js';
 import {
   getAndroidHighPriorityAlertStatus, startAndroidHighPriorityAlert, stopAndroidHighPriorityAlert,
@@ -18,7 +20,7 @@ import {
 import { loadAlertAudio } from './lib/persistence.js';
 import {
   getTaskReminderTriggerTime, isAndroidNotificationRuntime, isNativeNotificationRuntime, notificationChannelId,
-  notificationId, parseReminderOffset, requestSystemNotificationPermission, scheduleSnoozeReminder,
+  notificationId, requestSystemNotificationPermission, scheduleSnoozeReminder,
   showSystemNotification, syncScheduledReminders,
 } from './lib/notifications.js';
 
@@ -126,6 +128,12 @@ export default function App() {
   const activeAlertKey = activeAlert?.key || '';
   const highPriorityChannelId = notificationChannelId(state.settings, 'high');
   const [currentTime, setCurrentTime] = useState(() => new Date());
+  const calendarSyncMinute = Math.floor(currentTime.getTime() / 60_000) * 60_000;
+  const [clockRevision, setClockRevision] = useState(0);
+  const [deviceCapabilities, setDeviceCapabilities] = useState(() => readDeviceCapabilities());
+  const reminderClockRevision = useRef(0);
+  const calendarSyncSignature = useRef('');
+  const calendarSyncRequest = useRef(0);
 
   const enqueueAlert = useCallback((event) => {
     setRingAlerts((current) => current.some((item) => item.key === event.key) ? current : [...current, event]);
@@ -149,14 +157,66 @@ export default function App() {
   }, [celebration]);
 
   useEffect(() => {
-    const id = window.setInterval(() => setCurrentTime(new Date()), 30_000);
-    return () => window.clearInterval(id);
+    const monotonicNow = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+    let lastWall = Date.now();
+    let lastMonotonic = monotonicNow();
+    let lastOffset = new Date().getTimezoneOffset();
+    let lastDate = todayStr();
+    const refreshClock = () => {
+      const now = new Date();
+      const monotonic = monotonicNow();
+      const drift = now.getTime() - lastWall - (monotonic - lastMonotonic);
+      const offset = now.getTimezoneOffset();
+      const date = todayStr();
+      const changed = Math.abs(drift) > 2000 || offset !== lastOffset || date !== lastDate;
+      lastWall = now.getTime();
+      lastMonotonic = monotonic;
+      lastOffset = offset;
+      lastDate = date;
+      setCurrentTime(now);
+      if (changed) {
+        setClockRevision((revision) => revision + 1);
+        window.dispatchEvent(new Event('flowday:clock-change'));
+      }
+    };
+    const resume = () => {
+      if (document.visibilityState === 'visible') refreshClock();
+    };
+    const timer = window.setInterval(refreshClock, 15_000);
+    window.addEventListener('focus', resume);
+    window.addEventListener('pageshow', resume);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', resume);
+      window.removeEventListener('pageshow', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, []);
+
+  useEffect(() => {
+    const refreshCapabilities = () => setDeviceCapabilities(readDeviceCapabilities());
+    const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    window.addEventListener('resize', refreshCapabilities);
+    window.addEventListener('orientationchange', refreshCapabilities);
+    window.addEventListener('pageshow', refreshCapabilities);
+    motionQuery?.addEventListener?.('change', refreshCapabilities);
+    document.addEventListener('visibilitychange', refreshCapabilities);
+    return () => {
+      window.removeEventListener('resize', refreshCapabilities);
+      window.removeEventListener('orientationchange', refreshCapabilities);
+      window.removeEventListener('pageshow', refreshCapabilities);
+      motionQuery?.removeEventListener?.('change', refreshCapabilities);
+      document.removeEventListener('visibilitychange', refreshCapabilities);
+    };
   }, []);
 
   // Native notifications are registered with Android/iOS' OS scheduler. They keep
   // working when the WebView is backgrounded or closed; this does not hold a wake lock.
   useEffect(() => {
     if (!isHydrated) return undefined;
+    const forceClockSync = clockRevision !== reminderClockRevision.current;
+    reminderClockRevision.current = clockRevision;
     const sync = (force = false) => {
       void syncScheduledReminders(state, { force }).then((result) => {
         if (isNativeNotificationRuntime() && result.status === 'fallback' && result.detail) {
@@ -169,14 +229,38 @@ export default function App() {
     const resume = () => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') sync(true);
     };
-    sync();
+    sync(forceClockSync);
     window.addEventListener('focus', resume);
     document.addEventListener('visibilitychange', resume);
     return () => {
       window.removeEventListener('focus', resume);
       document.removeEventListener('visibilitychange', resume);
     };
-  }, [isHydrated, state]);
+  }, [clockRevision, isHydrated, state]);
+
+  useEffect(() => {
+    if (!isHydrated || !state.settings?.calendarSyncEnabled || !isFlowdayCalendarSyncAvailable()) {
+      calendarSyncRequest.current += 1;
+      calendarSyncSignature.current = '';
+      return undefined;
+    }
+    const calendarNow = new Date(calendarSyncMinute);
+    const entries = buildFlowdayCalendarEntries(state.tasks, { now: calendarNow });
+    const dayKey = `${calendarNow.getFullYear()}-${calendarNow.getMonth()}-${calendarNow.getDate()}-${calendarNow.getTimezoneOffset()}`;
+    const signature = `${dayKey}:${JSON.stringify(entries.map((item) => [item.key, item.title, item.description, item.startAt, item.timeZone, item.priority]))}`;
+    if (calendarSyncSignature.current === signature || calendarSyncSignature.current === `pending:${signature}`) return undefined;
+    const requestId = ++calendarSyncRequest.current;
+    calendarSyncSignature.current = `pending:${signature}`;
+    void syncFlowdayToDeviceCalendar(state.tasks, { now: calendarNow }).then((result) => {
+      if (calendarSyncRequest.current !== requestId) return;
+      calendarSyncSignature.current = result.status === 'synced' && !result.partial ? signature : '';
+      if (result.status !== 'synced') console.warn('FlowDay device-calendar sync:', result.detail || result.status);
+    }).catch((error) => {
+      if (calendarSyncRequest.current === requestId) calendarSyncSignature.current = '';
+      console.warn('FlowDay device-calendar sync failed:', error);
+    });
+    return undefined;
+  }, [calendarSyncMinute, clockRevision, isHydrated, state.settings?.calendarSyncEnabled, state.tasks]);
 
   // Local alarms run while FlowDay is open. Keep the in-app ring visible and also
   // post a native/browser system notification whenever the user has allowed it.
@@ -199,11 +283,10 @@ export default function App() {
           if (priority === 'low') return;
           const trigger = getTaskReminderTriggerTime(task);
           if (!trigger) return;
-          const offset = parseReminderOffset(task.reminder);
           const due = trigger.getTime();
-          const grace = priority === 'high' ? 5 * 60_000 : 10 * 60_000;
+          const grace = priority === 'high' ? 5 * 60_000 : 60_000;
           if (!Number.isFinite(due) || due > now || due <= now - grace) return;
-          const key = `task:${task.id}:${task.date}:${task.start}:${offset}`;
+          const key = `task:${task.id}:${task.date}:${task.start}`;
           if (notified.current.has(key)) return;
           markNotified(key);
           const category = task.category || (task.kind === 'health' ? 'Health routine' : task.generatedBy === 'auto-month' ? 'Planned task' : 'Personal task');
@@ -430,7 +513,15 @@ export default function App() {
   const hasProfile = !!state.profile?.onboarded;
 
   return (
-    <div className="app-shell" data-theme={state.settings?.accentTheme || 'white'}>
+    <div
+      className="app-shell"
+      data-theme={state.settings?.accentTheme || 'white'}
+      data-performance={deviceCapabilities.performance}
+      data-motion={deviceCapabilities.motion}
+      data-device-size={deviceCapabilities.deviceSize}
+      data-orientation={deviceCapabilities.orientation}
+      style={{ '--flowday-blur': `${deviceCapabilities.blur}px`, '--flowday-blur-soft': `${deviceCapabilities.blurSoft}px` }}
+    >
       {!isHydrated ? (
         <div className="boot-screen"><BrandLogo wordmark="FLOWDAY" /><b>Opening your day…</b><small>Checking this device’s saved routine.</small></div>
       ) : !hasProfile ? (

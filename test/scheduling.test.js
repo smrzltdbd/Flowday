@@ -14,9 +14,7 @@ const profile = (weekendDays = DEFAULT_WEEKEND_DAYS) => ({
 
 function interval(task) {
   const start = Number(task.start.slice(0, 2)) * 60 + Number(task.start.slice(3));
-  let end = Number(task.end.slice(0, 2)) * 60 + Number(task.end.slice(3));
-  if (end <= start) end += 1440;
-  return { start, end };
+  return { start, end: Math.min(1440, start + 30) };
 }
 
 test('weekend selections normalize, identify presets and follow the chosen weekday set', () => {
@@ -81,7 +79,7 @@ test('month generation aligns generated routine wake items and still clears only
   const person = profile([0, 6]);
   const metrics = calcMetrics(person);
   const routine = generateRoutine(person, metrics);
-  const custom = { id: 'custom-december', title: 'Custom appointment', date: '2026-12-14', start: '15:00', end: '16:00', kind: 'task', done: false };
+  const custom = { id: 'custom-december', title: 'Custom appointment', date: '2026-12-14', start: '15:00', kind: 'task', done: false };
   const officeWakeUp = { enabled: true, time: '10:00', daysCustomized: false };
   const generated = generateMonthSchedule([custom], person, metrics, routine, month, officeWakeUp);
   const wake = generated.find((task) => task.generatedType === 'routine' && task.date === '2026-12-14' && task.title === 'Wake up + daylight');
@@ -89,6 +87,7 @@ test('month generation aligns generated routine wake items and still clears only
   const focusBlocks = generated.filter((task) => task.date === '2026-12-14' && task.title === 'Focused work block');
   assert.ok(focusBlocks.length > 0);
   assert.ok(focusBlocks.every((task) => task.start >= '10:00'));
+  assert.ok(generated.every((task) => !Object.hasOwn(task, 'end')));
   const cleared = clearGeneratedMonth(generated, month);
   assert.deepEqual(cleared, [custom]);
 });
@@ -122,10 +121,10 @@ test('regenerate is idempotent, preserves custom tasks and generated items avoid
   const metrics = calcMetrics(person);
   const routine = generateRoutine(person, metrics);
   const custom = [
-    { id: 'meeting-a', title: 'Client meeting', date: '2026-02-02', start: '09:00', end: '11:00', kind: 'task', done: false },
-    { id: 'weekly-a', title: 'Weekly review & planning', date: '2026-02-05', start: '16:00', end: '16:30', kind: 'task', done: false },
-    { id: 'personal-b', title: 'Family lunch', date: '2026-02-07', start: '12:00', end: '13:00', kind: 'task', done: true },
-    { id: 'walk-b', title: 'Outdoor walk', date: '2026-02-07', start: '10:00', end: '10:30', kind: 'task', done: false },
+    { id: 'meeting-a', title: 'Client meeting', date: '2026-02-02', start: '09:00', kind: 'task', done: false },
+    { id: 'weekly-a', title: 'Weekly review & planning', date: '2026-02-05', start: '16:00', kind: 'task', done: false },
+    { id: 'personal-b', title: 'Family lunch', date: '2026-02-07', start: '12:00', kind: 'task', done: true },
+    { id: 'walk-b', title: 'Outdoor walk', date: '2026-02-07', start: '10:00', kind: 'task', done: false },
   ];
 
   const generated = generateMonthSchedule(custom, person, metrics, routine, month);
@@ -136,17 +135,17 @@ test('regenerate is idempotent, preserves custom tasks and generated items avoid
   assert.equal(regenerated.filter((task) => task.date === '2026-02-05' && task.title === 'Weekly review & planning').length, 1);
   assert.equal(regenerated.filter((task) => task.date === '2026-02-07' && task.title === 'Outdoor walk').length, 1);
   assert.equal(regenerated.filter((task) => task.generatedBy === 'auto-month').length, generated.filter((task) => task.generatedBy === 'auto-month').length);
+  assert.ok(regenerated.every((task) => !Object.hasOwn(task, 'end')));
 
   const monthItems = regenerated.filter((task) => task.generatedBy === 'auto-month');
   for (const generatedTask of monthItems) {
-    const { start, end } = interval(generatedTask);
+    const generatedStart = Number(generatedTask.start.slice(0, 2)) * 60 + Number(generatedTask.start.slice(3));
     for (const customTask of custom.filter((task) => task.date === generatedTask.date)) {
       const other = interval(customTask);
-      assert.ok(!(start < other.end && end > other.start), `${generatedTask.title} overlaps ${customTask.title}`);
+      assert.ok(generatedStart < other.start || generatedStart >= other.end, `${generatedTask.title} collides with ${customTask.title}'s start slot`);
     }
     for (const otherTask of monthItems.filter((task) => task.date === generatedTask.date && task.id !== generatedTask.id)) {
-      const other = interval(otherTask);
-      assert.ok(!(start < other.end && end > other.start), `${generatedTask.title} overlaps generated ${otherTask.title}`);
+      assert.notEqual(generatedTask.start, otherTask.start, `${generatedTask.title} shares a start with ${otherTask.title}`);
     }
   }
 
@@ -245,7 +244,7 @@ test('per-day overtime moves only that day’s finish and evening routines; rege
     ...baseRhythm,
     lateFinishAdjustments: { '2026-12-14': 30, '2026-12-15': 60 },
   });
-  const custom = { id: 'custom-office-day', title: 'Custom client call', date: '2026-12-14', start: '12:30', end: '12:45', kind: 'task', done: false };
+  const custom = { id: 'custom-office-day', title: 'Custom client call', date: '2026-12-14', start: '12:30', kind: 'task', done: false };
   const regenerated = generateMonthSchedule([...baseline, custom], person, metrics, routine, month, null, lateRhythm);
   const get = (date, title) => regenerated.find((task) => task.date === date && task.title === title);
   const beforeDinner = baseline.find((task) => task.date === '2026-12-14' && task.title === 'Dinner');
@@ -281,7 +280,7 @@ test('monthly summary reports work/off days, round-trip commute estimates and sc
   assert.equal(summary.commuteOneWayMinutes, 45);
   assert.equal(summary.commuteMinutes, 90 * workdayCount);
   assert.equal(summary.scheduledBlockCount, tasks.filter((task) => task.date.startsWith(`${month}-`)).length);
-  assert.ok(summary.scheduledMinutes > 0);
+  assert.equal(Object.hasOwn(summary, 'scheduledMinutes'), false);
   assert.equal(summarizeMonthSchedule(tasks, month, person, { enabled: false }).commuteMinutes, null);
 });
 

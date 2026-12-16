@@ -2,7 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { BACKUP_HANDLE_RECORD, deleteRecord, persistState, readRecord, writeRecord } from './persistence.js';
 import { ensureFlowdayLocalFolder, FLOWDAY_LOCAL_BACKUP_FOLDER } from './localFolder.js';
-import { todayStr, timeToMin } from './engine.js';
+import { stripTaskEnd, todayStr, timeToMin } from './engine.js';
 
 export const BACKUP_FOLDER = 'LifeRoutine_Data';
 export const BACKUP_LATEST_FILE = 'LifeRoutine_Backup_Latest.json';
@@ -38,10 +38,10 @@ export function createBackupBundle(state) {
       profile: state.profile || null,
       metrics: state.metrics || null,
       routine: Array.isArray(state.routine) ? state.routine : [],
-      tasks: Array.isArray(state.tasks) ? state.tasks : [],
+      tasks: Array.isArray(state.tasks) ? state.tasks.map(stripTaskEnd) : [],
       waterLog: state.waterLog || {},
       streak: state.streak || { count: 0, lastDate: null },
-      missedItems: Array.isArray(state.missedItems) ? state.missedItems : [],
+      missedItems: Array.isArray(state.missedItems) ? state.missedItems.map(stripTaskEnd) : [],
       missedDismissed: state.missedDismissed === true,
       expiredHealthDates: Array.isArray(state.expiredHealthDates) ? state.expiredHealthDates : [],
       settings: state.settings || {},
@@ -301,7 +301,7 @@ export function normalizeRestoredState(input) {
   const tasks = Array.isArray(root.tasks) ? root.tasks : grouped ? Object.values(grouped).flat() : null;
   if (!tasks) throw new Error('This file does not contain a LifeRoutine schedule.');
   const isValidTask = (task) => task && typeof task === 'object' && typeof task.title === 'string' && typeof task.date === 'string' && typeof task.start === 'string';
-  const validTasks = tasks.filter(isValidTask).map((task) => ({ priority: 'normal', reminder: 'none', done: false, kind: 'task', ...task }));
+  const validTasks = tasks.filter(isValidTask).map((task) => stripTaskEnd({ priority: 'normal', done: false, kind: 'task', ...task }));
   const profile = root.profile && typeof root.profile === 'object' ? root.profile : null;
   if (profile && (typeof profile.age !== 'number' || typeof profile.heightCm !== 'number' || typeof profile.weightKg !== 'number')) {
     throw new Error('Backup profile data is incomplete.');
@@ -313,7 +313,7 @@ export function normalizeRestoredState(input) {
     tasks: validTasks,
     waterLog: root.waterLog || root.hydrationByDate || {},
     streak: root.streak || { count: 0, lastDate: null },
-    missedItems: Array.isArray(root.missedItems) ? root.missedItems : [],
+    missedItems: Array.isArray(root.missedItems) ? root.missedItems.map(stripTaskEnd) : [],
     missedDismissed: root.missedDismissed === true,
     expiredHealthDates: Array.isArray(root.expiredHealthDates) ? root.expiredHealthDates : [],
     settings: { notifications: false, ...(root.settings || {}), demo: false, autoBackup: false },

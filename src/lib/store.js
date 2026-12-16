@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   addDays, calcMetrics, clearGeneratedMonth, DEFAULT_WORK_RHYTHM, generateMonthSchedule, generateRoutine,
-  generateRoutineForDate, isValidDateString, materializeHealth, normalizeOfficeWakeUp, normalizeWorkRhythm, normalizeWorkweekOffDays, seedDemo, todayStr,
-  timeToMin, minToTime, uid,
+  generateRoutineForDate, isValidDateString, localDateTimeFromParts, materializeHealth,
+  normalizeOfficeWakeUp, normalizeWorkRhythm, normalizeWorkweekOffDays, seedDemo, stripTaskEnd, todayStr,
+  timeToMin, toDateStr, uid,
 } from './engine.js';
 import { deleteAlertAudio, loadPersistedState, persistState, readLegacyState, STATE_KEY, STATE_RECORD, deleteRecord } from './persistence.js';
 import { normalizeRestoredState, persistAndSyncState } from './deviceBackup.js';
@@ -29,7 +30,7 @@ const emptyState = () => ({
     officeWakeUp: { enabled: false, time: '06:30', daysCustomized: false },
     workRhythm: { ...DEFAULT_WORK_RHYTHM, checklistItems: [...DEFAULT_WORK_RHYTHM.checklistItems], anchorRingtones: { ...DEFAULT_WORK_RHYTHM.anchorRingtones }, lateFinishAdjustments: {} },
     wakeRingtone: 'morning-bell', taskRingtone: 'soft-glass-chime', customAudio: null,
-    taskAlerts: true, audioAlerts: true, vibration: true,
+    taskAlerts: true, audioAlerts: true, vibration: true, calendarSyncEnabled: false,
   },
 });
 
@@ -50,9 +51,14 @@ function normalizeStoredState(saved) {
     profile: saved?.profile ? { ...saved.profile, weekendDays: normalizeWorkweekOffDays(saved.profile.weekendDays) } : null,
     settings: { ...emptyState().settings, ...(saved?.settings || {}) },
     waterLog: saved?.waterLog || {},
-    tasks: Array.isArray(saved?.tasks) ? saved.tasks.filter((task) => task && typeof task === 'object' && !Array.isArray(task)) : [],
+    tasks: Array.isArray(saved?.tasks)
+      ? saved.tasks.filter((task) => task && typeof task === 'object' && !Array.isArray(task)).map(stripTaskEnd)
+      : [],
     routine: Array.isArray(saved?.routine) ? saved.routine : [],
-    missedItems: Array.isArray(saved?.missedItems) ? saved.missedItems.filter((item) => item && typeof item === 'object' && isValidDateString(item.date)) : [],
+    missedItems: Array.isArray(saved?.missedItems)
+      ? saved.missedItems.filter((item) => item && typeof item === 'object' && isValidDateString(item.date)).map(stripTaskEnd)
+      : [],
+
     missedDismissed: saved?.missedDismissed === true,
     expiredHealthDates: Array.isArray(saved?.expiredHealthDates) ? [...new Set(saved.expiredHealthDates.filter(isValidDateString))] : [],
   };
@@ -66,6 +72,7 @@ function normalizeStoredState(saved) {
   if (!state.settings.customAudio && state.settings.taskRingtone === 'device-audio') state.settings.taskRingtone = 'soft-glass-chime';
   state.settings.taskAlerts = state.settings.taskAlerts !== false;
   state.settings.audioAlerts = state.settings.audioAlerts !== false;
+  state.settings.calendarSyncEnabled = state.settings.calendarSyncEnabled === true;
   state.settings.vibration = state.settings.vibration !== false;
   const today = todayStr();
   if (state.profile?.onboarded && state.routine.length && !hasRoutineHealth(state.tasks, today, state.expiredHealthDates)) {
@@ -265,18 +272,20 @@ export function useAppState() {
     return () => { active = false; };
   }, [state, isHydrated]);
 
-  // Expire unfinished task blocks against their local end time. The resulting
-  // missed-item log is persisted with the rest of the device-local app state.
+  // Move unfinished start-only tasks to Missed Items ten minutes after their
+  // device-local start. Clock/time-zone changes trigger an immediate re-check.
   useEffect(() => {
     if (!isHydrated) return undefined;
     const prune = () => setState((current) => expireUncompletedTasks(current, new Date()));
     prune();
     const timer = window.setInterval(prune, 30_000);
     window.addEventListener('focus', prune);
+    window.addEventListener('flowday:clock-change', prune);
     document.addEventListener('visibilitychange', prune);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener('focus', prune);
+      window.removeEventListener('flowday:clock-change', prune);
       document.removeEventListener('visibilitychange', prune);
     };
   }, [isHydrated]);
@@ -299,7 +308,12 @@ export function useAppState() {
     };
     const timer = window.setInterval(ensureToday, 60_000);
     window.addEventListener('focus', ensureToday);
-    return () => { window.clearInterval(timer); window.removeEventListener('focus', ensureToday); };
+    window.addEventListener('flowday:clock-change', ensureToday);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', ensureToday);
+      window.removeEventListener('flowday:clock-change', ensureToday);
+    };
   }, [isHydrated, state.profile?.onboarded, state.routine]);
 
   const completeOnboarding = (profile, officeWakeUpConfig) => {
@@ -338,25 +352,24 @@ export function useAppState() {
   };
 
   const addTask = (data) => {
-    const task = { id: uid(), kind: 'task', done: false, priority: 'medium', reminder: '10', category: 'Personal', taskRingtone: 'default', createdAt: Date.now(), ...data };
+    const task = stripTaskEnd({ id: uid(), kind: 'task', done: false, priority: 'medium', category: 'Personal', taskRingtone: 'default', createdAt: Date.now(), ...data });
     setState((s) => ({ ...s, tasks: [...s.tasks, task] }));
     return task;
   };
 
   const updateTask = (id, patch) => setState((s) => {
     const current = s.tasks.find((t) => t.id === id);
-    let tasks = s.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t));
+    const safePatch = { ...(patch || {}) };
+    delete safePatch.end;
+    let tasks = s.tasks.map((t) => (t.id === id ? stripTaskEnd({ ...t, ...safePatch }) : t));
     let routine = s.routine;
-    if (current?.kind === 'health' && ['title', 'detail', 'start', 'end', 'icon'].some((key) => key in patch)) {
-      const nextStart = patch.start || current.start;
-      const nextEnd = patch.end || current.end;
-      let dur = timeToMin(nextEnd) - timeToMin(nextStart);
-      if (dur <= 0) dur += 1440;
+    if (current?.kind === 'health' && ['title', 'detail', 'start', 'icon'].some((key) => key in safePatch)) {
+      const nextStart = safePatch.start || current.start;
       routine = s.routine.map((item) => item.title === current.title && item.time === current.start
-        ? { ...item, title: patch.title ?? item.title, detail: patch.detail ?? item.detail, icon: patch.icon ?? item.icon, time: nextStart, dur }
+        ? { ...item, title: safePatch.title ?? item.title, detail: safePatch.detail ?? item.detail, icon: safePatch.icon ?? item.icon, time: nextStart }
         : item);
       tasks = tasks.map((task) => task.kind === 'health' && task.id !== id && task.title === current.title && task.start === current.start
-        ? { ...task, title: patch.title ?? task.title, detail: patch.detail ?? task.detail, icon: patch.icon ?? task.icon, start: nextStart, end: nextEnd }
+        ? stripTaskEnd({ ...task, title: safePatch.title ?? task.title, detail: safePatch.detail ?? task.detail, icon: safePatch.icon ?? task.icon, start: nextStart })
         : task);
     }
     return { ...s, tasks, routine };
@@ -390,17 +403,18 @@ export function useAppState() {
   const snoozeTask = (id, mins) => {
     setState((s) => ({
       ...s,
-      tasks: s.tasks.map((t) => {
-        if (t.id !== id) return t;
-        const oldStart = timeToMin(t.start), oldEnd = timeToMin(t.end);
-        const newStart = oldStart + mins, newEnd = oldEnd + mins;
-        const dayShift = Math.floor(newStart / 1440);
-        return {
-          ...t,
-          start: minToTime(newStart), end: minToTime(newEnd),
-          date: dayShift ? addDays(t.date, dayShift) : t.date,
+      tasks: s.tasks.map((task) => {
+        if (task.id !== id) return task;
+        const currentStart = localDateTimeFromParts(task.date, task.start);
+        const now = new Date();
+        const anchor = currentStart && currentStart.getTime() > now.getTime() ? currentStart : now;
+        const shifted = new Date(anchor.getTime() + Math.max(1, Number(mins) || 1) * 60_000);
+        return stripTaskEnd({
+          ...task,
+          start: `${String(shifted.getHours()).padStart(2, '0')}:${String(shifted.getMinutes()).padStart(2, '0')}`,
+          date: toDateStr(shifted),
           reminder: 'at',
-        };
+        });
       }),
     }));
   };

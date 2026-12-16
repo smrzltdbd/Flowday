@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import Icon from './icons.jsx';
 import { BUILT_IN_RINGTONES, DEFAULT_TASK_RINGTONE, DEVICE_AUDIO_ID } from '../lib/alertAudio.js';
-import { fmtDateLong, formatDuration, generateRoutineForDate, isValidDateString, isValidTimeString, isWeekendDate, minToTime, monthDateStrings, normalizePriority, pad, summarizeMonthSchedule, timeToMin, todayStr } from '../lib/engine.js';
+import { fmtDateLong, formatDuration, generateRoutineForDate, isValidDateString, isValidTimeString, isWeekendDate, localDateTimeFromParts, monthDateStrings, nextTaskStart, normalizePriority, pad, summarizeMonthSchedule, todayStr } from '../lib/engine.js';
 
-const monthLabel = (date) => new Date(date + 'T12:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+const monthLabel = (date) => new Date(date + 'T12:00:00').toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
 
 export function CalendarSheet({ selectedDate, tasks, profile, metrics, routine, officeWakeUp, workRhythm, onSelect, onClose, onGenerateMonth, onClearMonth }) {
   const safeSelectedDate = isValidDateString(selectedDate) ? selectedDate : todayStr();
@@ -77,7 +77,7 @@ export function CalendarSheet({ selectedDate, tasks, profile, metrics, routine, 
           <div><b>{summary.workdays}</b><small>workdays</small></div>
           <div><b>{summary.offDays}</b><small>off-days</small></div>
           <div><b>{summary.commuteMinutes === null ? '—' : formatDuration(summary.commuteMinutes)}</b><small>commute · RT est.</small></div>
-          <div><b>{summary.scheduledBlockCount}</b><small>blocks · {formatDuration(summary.scheduledMinutes)}</small></div>
+          <div><b>{summary.scheduledBlockCount}</b><small>scheduled blocks</small></div>
         </div>
         <div className="cal-grid">
           {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((d, i) => <span className="cal-dow" key={`${d}${i}`}>{d}</span>)}
@@ -106,24 +106,22 @@ export function CalendarSheet({ selectedDate, tasks, profile, metrics, routine, 
   );
 }
 
-const nearestHalfHour = () => {
-  const now = new Date();
-  const t = Math.ceil((now.getHours() * 60 + now.getMinutes()) / 30) * 30;
-  return minToTime(t % 1440);
-};
-
 export function TaskFormSheet({ initial, prefill, date, settings, onClose, onSave, onDelete, onSnooze }) {
   const isEdit = !!initial;
+  const nextSlot = nextTaskStart();
+  const requestedDate = [initial?.date, prefill?.date, date].find(isValidDateString);
+  const requestedStart = [initial?.start, prefill?.start].find(isValidTimeString);
+  const baseDate = requestedDate || nextSlot.date;
+  const initialDate = !isEdit && !requestedStart && baseDate === todayStr() && nextSlot.date !== baseDate
+    ? nextSlot.date
+    : baseDate;
+  const initialStart = requestedStart || nextSlot.start;
   const [title, setTitle] = useState(initial?.title || prefill?.title || '');
   const [detail, setDetail] = useState(initial?.detail || prefill?.detail || '');
-  const initialDate = [initial?.date, prefill?.date, date].find(isValidDateString) || todayStr();
   const [taskDate, setTaskDate] = useState(initialDate);
-  const initialStart = [initial?.start, prefill?.start].find(isValidTimeString) || nearestHalfHour();
   const [start, setStart] = useState(initialStart);
-  const initialEnd = [initial?.end, prefill?.end].find(isValidTimeString) || minToTime(timeToMin(initialStart) + 60);
-  const [end, setEnd] = useState(initialEnd);
+  const [formNow, setFormNow] = useState(() => new Date());
   const [priority, setPriority] = useState(normalizePriority(initial?.priority || prefill?.priority || 'medium'));
-  const [reminder, setReminder] = useState(initial?.reminder || prefill?.reminder || '10');
   const [category, setCategory] = useState(initial?.category || prefill?.category || (initial?.kind === 'health' ? 'Health' : 'Personal'));
   const [taskRingtone, setTaskRingtone] = useState(initial?.taskRingtone || 'default');
   const [error, setError] = useState('');
@@ -137,12 +135,33 @@ export function TaskFormSheet({ initial, prefill, date, settings, onClose, onSav
     ...(settings?.customAudio?.id === DEVICE_AUDIO_ID ? [{ value: DEVICE_AUDIO_ID, label: `My audio · ${settings.customAudio.name}` }] : []),
   ];
 
+  useEffect(() => {
+    const refreshClock = () => setFormNow(new Date());
+    const timer = window.setInterval(refreshClock, 15_000);
+    window.addEventListener('focus', refreshClock);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshClock);
+    };
+  }, []);
+
+  const inputTimeMin = taskDate === todayStr() ? `${pad(formNow.getHours())}:${pad(formNow.getMinutes())}` : undefined;
+  const clearError = () => setError('');
+
   const submit = (e) => {
     e.preventDefault();
     if (!title.trim()) { setError('Add a name for this task.'); return; }
-    if (end === start) { setError('Start and end time can’t be the same.'); return; }
+    const scheduledStart = localDateTimeFromParts(taskDate, start);
+    if (!scheduledStart) {
+      setError('Choose a valid date and local start time for this device.');
+      return;
+    }
+    if (scheduledStart.getTime() <= Date.now()) {
+      setError('Choose a future start time using your device’s local date and clock.');
+      return;
+    }
     onSave({
-      title: title.trim(), detail: detail.trim(), date: taskDate, start, end, priority, reminder,
+      title: title.trim(), detail: detail.trim(), date: taskDate, start, priority,
       category, taskRingtone: taskToneOptions.some((option) => option.value === taskRingtone) ? taskRingtone : 'default',
       kind: initial?.kind || 'task', icon: initial?.icon,
     });
@@ -165,13 +184,15 @@ export function TaskFormSheet({ initial, prefill, date, settings, onClose, onSav
           <input className="input" value={detail} onChange={(e) => setDetail(e.target.value)} placeholder="Add a little context" maxLength={130} />
         </div>
         <div className="field">
-          <label>Date</label>
-          <input className="input" type="date" value={taskDate} onChange={(e) => setTaskDate(e.target.value)} />
+          <label>Local date</label>
+          <input className="input" type="date" min={todayStr()} value={taskDate} onChange={(e) => { setTaskDate(e.target.value); clearError(); }} />
         </div>
-        <div className="two-col">
-          <div className="field"><label>Start time</label><input className="input" type="time" value={start} onChange={(e) => setStart(e.target.value)} /></div>
-          <div className="field"><label>End time</label><input className="input" type="time" value={end} onChange={(e) => setEnd(e.target.value)} /></div>
+        <div className="field">
+          <label>Start time · device local</label>
+          <input className="input" type="time" step="60" min={inputTimeMin} value={start} onChange={(e) => { setStart(e.target.value); clearError(); }} />
+          <p className="field-hint">FlowDay uses one scheduled start time. Unfinished items move to Missed Items 10 minutes after start.</p>
         </div>
+        {error && <p className="field-error" role="alert">⚠ {error}</p>}
         <div className="field">
           <label>Category</label>
           <select className="input" value={category} onChange={(event) => setCategory(event.target.value)}>
@@ -185,11 +206,8 @@ export function TaskFormSheet({ initial, prefill, date, settings, onClose, onSav
           </div>
         </div>
         <div className="field">
-          <label><Icon name="bell" size={13} /> Smart reminder</label>
-          <div className="chip-row">
-            {[['none', 'None'], ['at', 'At time'], ['10', '10 min'], ['30', '30 min']].map(([key, label]) => <button type="button" key={key} className={`chip ${reminder === key ? 'active' : ''}`} onClick={() => setReminder(key)}>{label}</button>)}
-          </div>
-          {reminder === 'none' && <p className="field-hint">No scheduled alert will ring for this task.</p>}
+          <label><Icon name="bell" size={13} /> Priority alerts</label>
+          <p className="field-hint">Low stays silent · Medium alerts once at start · High rings for up to 5 minutes with a Stop action.</p>
         </div>
         <div className="field">
           <label><Icon name="music" size={13} /> Task ringtone</label>
@@ -198,7 +216,6 @@ export function TaskFormSheet({ initial, prefill, date, settings, onClose, onSav
           </select>
           <p className="field-hint">Use Default to follow your scheduled-task ringtone in Settings.</p>
         </div>
-        {error && <p className="small" style={{ color: '#fff', margin: '-4px 0 14px' }}>⚠ {error}</p>}
         {isEdit && onSnooze && <div className="glass-soft" style={{ padding: 14, marginBottom: 16 }}>
           <p className="tiny muted" style={{ marginBottom: 10 }}>NEED A LITTLE MORE TIME?</p>
           <div className="chip-row">

@@ -18,14 +18,14 @@ test('native reminder candidates include only future, enabled and in-horizon tas
     { id: 'future', title: 'Future check-in', category: 'Health', date: '2026-12-14', start: '10:00', reminder: '10', priority: 'high' },
     { id: 'done', title: 'Already done', date: '2026-12-14', start: '10:15', reminder: 'at', done: true },
     { id: 'past', title: 'Past alert', date: '2026-12-14', start: '08:00', reminder: 'at' },
-    { id: 'none', title: 'No alert', date: '2026-12-14', start: '11:00', reminder: 'none' },
+    { id: 'low', title: 'Low priority stays silent', date: '2026-12-14', start: '11:00', reminder: 'at', priority: 'low' },
     { id: 'outside', title: 'Outside horizon', date: '2027-01-14', start: '10:00', reminder: 'at' },
   ];
 
   const scheduled = buildReminderNotifications(baseState(tasks), { now, horizonDays: 30 });
   assert.equal(scheduled.length, 1);
   assert.equal(scheduled[0].title, 'Future check-in');
-  assert.equal(scheduled[0].schedule.at.getTime(), new Date('2026-12-14T09:50:00').getTime());
+  assert.equal(scheduled[0].schedule.at.getTime(), new Date('2026-12-14T10:00:00').getTime());
   assert.equal(scheduled[0].extra.flowdayManaged, 'reminder');
   assert.equal(scheduled[0].title, 'Future check-in');
   assert.equal(scheduled[0].body.includes(fmtTime('10:00')), true);
@@ -37,7 +37,20 @@ test('native reminder candidates include only future, enabled and in-horizon tas
   assert.equal(scheduled[0].channelId, undefined); // Android channel IDs are added only in the Android runtime.
 });
 
-test('reminder parsing is strict and a reminder offset can cross local midnight safely', () => {
+test('priority, not a legacy reminder offset or none value, determines task alert eligibility', () => {
+  const now = new Date(2026, 11, 14, 8, 0, 0);
+  const state = baseState([
+    { id: 'legacy-offset', title: 'Offset item', date: '2026-12-14', start: '09:00', reminder: '30', priority: 'medium' },
+    { id: 'legacy-none', title: 'Legacy none item', date: '2026-12-14', start: '10:00', reminder: 'none', priority: 'high' },
+    { id: 'silent', title: 'Low priority item', date: '2026-12-14', start: '11:00', reminder: 'at', priority: 'low' },
+  ]);
+  const scheduled = buildReminderNotifications(state, { now });
+  assert.deepEqual(scheduled.map((item) => item.extra.taskId), ['legacy-offset', 'legacy-none']);
+  assert.deepEqual(scheduled.map((item) => item.schedule.at.getHours()), [9, 10]);
+  assert.deepEqual(scheduled.map((item) => item.schedule.at.getMinutes()), [0, 0]);
+});
+
+test('legacy reminder offsets remain parseable but notification triggers stay at the local start', () => {
   assert.equal(parseReminderOffset('at'), 0);
   assert.equal(parseReminderOffset('10'), 10);
   assert.equal(parseReminderOffset(1440), 1440);
@@ -48,9 +61,9 @@ test('reminder parsing is strict and a reminder offset can cross local midnight 
     id: 'midnight-task', date: '2026-12-15', start: '00:05', reminder: '10',
   });
   assert.ok(trigger instanceof Date);
-  assert.equal(trigger.getDate(), 14);
-  assert.equal(trigger.getHours(), 23);
-  assert.equal(trigger.getMinutes(), 55);
+  assert.equal(trigger.getDate(), 15);
+  assert.equal(trigger.getHours(), 0);
+  assert.equal(trigger.getMinutes(), 5);
 });
 
 test('daily office reminders use the supplied local date and preserve 24-hour wall time', () => {
@@ -87,18 +100,18 @@ test('monthly generated task occurrences are scheduled as local one-time instanc
   assert.equal(scheduled[0].schedule.at.getMinutes(), 15);
 });
 
-test('past and malformed task reminders are excluded while a near-future midnight alert stays queued', () => {
+test('past and malformed local start times are excluded while a near-future midnight start stays queued', () => {
   const now = new Date(2026, 11, 14, 23, 54, 0);
   const tasks = [
     { id: 'midnight', title: 'Midnight task', date: '2026-12-15', start: '00:05', reminder: '10' },
     { id: 'past', title: 'Past task', date: '2026-12-14', start: '23:40', reminder: 'at' },
-    { id: 'malformed', title: 'Bad reminder', date: '2026-12-15', start: '00:10', reminder: '10 minutes' },
+    { id: 'malformed', title: 'Bad local time', date: '2026-12-15', start: '25:70', reminder: '10' },
   ];
   const scheduled = buildReminderNotifications(baseState(tasks), { now });
   assert.deepEqual(scheduled.map((item) => item.extra.taskId), ['midnight']);
-  assert.equal(scheduled[0].schedule.at.getDate(), 14);
-  assert.equal(scheduled[0].schedule.at.getHours(), 23);
-  assert.equal(scheduled[0].schedule.at.getMinutes(), 55);
+  assert.equal(scheduled[0].schedule.at.getDate(), 15);
+  assert.equal(scheduled[0].schedule.at.getHours(), 0);
+  assert.equal(scheduled[0].schedule.at.getMinutes(), 5);
 });
 
 test('reminders stay disabled until notifications and an onboarded profile are enabled', () => {

@@ -6,6 +6,9 @@ import {
 import { openAndroidAppSettings } from '../lib/nativeSettings.js';
 import { requestExactAlarmPermission } from '../lib/notifications.js';
 import {
+  downloadFlowdayCalendarIcs, requestDeviceCalendarPermission, syncFlowdayToDeviceCalendar,
+} from '../lib/deviceCalendar.js';
+import {
   detectFlowdayRuntime, readPermissionStatuses, requestFileAccessPermission,
 } from '../lib/permissionStatus.js';
 
@@ -30,7 +33,8 @@ function fallbackStatuses() {
     localData: { status: 'fallback', detail: 'Permission status could not be checked; FlowDay keeps its in-memory routine available.' },
     localFolder: { status: 'fallback', detail: 'The native folder could not be checked; local app storage remains available.' },
     fileAccess: { status: 'fallback', detail: 'File access could not be checked. Local saving and manual export/import remain available.' },
-    calendarAlarm: { status: 'fallback', detail: 'System Calendar/Alarm access could not be checked. FlowDay in-app reminders remain available.' },
+    calendarAlarm: { status: 'fallback', detail: 'Reminder timing could not be checked; local and in-app reminders remain available.' },
+    deviceCalendar: { status: 'fallback', detail: 'Device calendar support could not be checked. Download an .ics file as a fallback.' },
     batteryOptimization: { status: 'fallback', detail: 'Android battery-optimization status could not be checked.' },
     reminderQueue: { status: 'fallback', scheduledCount: 0, detail: 'The scheduled reminder queue could not be inspected.' },
     health: { status: 'fallback', detail: 'Health connection status could not be checked. Manual health data and routines remain available.' },
@@ -214,6 +218,56 @@ export default function PermissionsSetup({
     } finally { setBusy(''); }
   };
 
+  const exportCalendarFile = () => {
+    const result = downloadFlowdayCalendarIcs(state.tasks);
+    showToast?.(result.detail || (result.status === 'downloaded' ? 'Calendar file downloaded.' : 'The calendar file could not be created.'));
+  };
+
+  const handleDeviceCalendarSync = async () => {
+    setBusy('device-calendar');
+    try {
+      const isAndroid = runtime.isNative && runtime.platform === 'android';
+      let connection = statuses?.deviceCalendar || { status: 'checking' };
+      if (!isAndroid) {
+        const fallback = downloadFlowdayCalendarIcs(state.tasks);
+        showToast?.(fallback.detail || 'Import the downloaded .ics file into your device calendar.');
+        return;
+      }
+
+      if (connection.status === 'fallback') {
+        const fallback = downloadFlowdayCalendarIcs(state.tasks);
+        showToast?.(fallback.detail || 'Import the downloaded .ics file into your device calendar.');
+        return;
+      }
+      if (connection.status !== 'granted') connection = await requestDeviceCalendarPermission();
+      if (connection.status !== 'granted') {
+        const fallback = downloadFlowdayCalendarIcs(state.tasks);
+        showToast?.(`Calendar permission or provider is unavailable. ${fallback.detail || 'Use the .ics file to import the schedule.'}`);
+        await refresh();
+        return;
+      }
+
+      const result = await syncFlowdayToDeviceCalendar(state.tasks);
+      if (result.status === 'synced') {
+        onUpdateSettings?.({ calendarSyncEnabled: true });
+        showToast?.(`${result.detail || 'FlowDay items synced.'} Future schedule changes will sync automatically.`);
+      } else {
+        const fallback = downloadFlowdayCalendarIcs(state.tasks);
+        showToast?.(`${result.detail || 'Device calendar sync failed.'} ${fallback.detail || ''}`.trim());
+      }
+      await refresh();
+    } catch (error) {
+      const fallback = downloadFlowdayCalendarIcs(state.tasks);
+      showToast?.(`${error?.message || 'Device calendar sync failed.'} ${fallback.detail || ''}`.trim());
+      await refresh();
+    } finally { setBusy(''); }
+  };
+
+  const pauseDeviceCalendarSync = () => {
+    onUpdateSettings?.({ calendarSyncEnabled: false });
+    showToast?.('Automatic FlowDay-to-calendar sync is paused. Existing calendar entries are left in place.');
+  };
+
   const handleBatteryOptimization = async () => {
     setBusy('battery');
     try {
@@ -312,7 +366,8 @@ export default function PermissionsSetup({
   const localData = statuses?.localData || { status: 'checking', detail: 'Checking automatic on-device saving…' };
   const localFolder = statuses?.localFolder || { status: 'checking', detail: 'Checking the private Flowday folder…' };
   const fileAccess = statuses?.fileAccess || { status: 'checking', detail: 'Checking optional backup access…' };
-  const calendarAlarm = statuses?.calendarAlarm || { status: 'checking', detail: 'Checking system reminder support…' };
+  const calendarAlarm = statuses?.calendarAlarm || { status: 'checking', detail: 'Checking exact-alarm timing…' };
+  const deviceCalendar = statuses?.deviceCalendar || { status: 'checking', detail: 'Checking device-calendar support…' };
   const batteryOptimization = statuses?.batteryOptimization || { status: 'checking', detail: 'Checking Android battery settings…' };
   const reminderQueue = statuses?.reminderQueue || { status: 'checking', scheduledCount: 0, detail: 'Checking the scheduled reminder queue…' };
   const health = statuses?.health || { status: 'checking', detail: 'Checking Health Connect…' };
@@ -369,6 +424,21 @@ export default function PermissionsSetup({
           <button type="button" className="permission-row-action" disabled={!!busy || calendarAlarm.status === 'granted' || calendarAlarm.status === 'fallback' || !runtime.isNative} onClick={handleCalendarAlarm}>
             {busy === 'alarms' ? 'Opening…' : calendarAlarm.status === 'granted' ? 'Ready' : calendarAlarm.status === 'denied' ? 'Open Settings' : calendarAlarm.status === 'fallback' ? 'In-app alerts' : runtime.platform === 'android' ? 'Allow timing' : 'Allow'}
           </button>
+        </article>
+
+        <article className="permission-row permission-row-calendar">
+          <span className="permission-row-icon"><Icon name="cal" size={17} /></span>
+          <div className="permission-row-copy">
+            <div className="permission-row-title"><b>Device calendar · FlowDay → calendar</b><StatusBadge status={deviceCalendar.status} runtime={runtime} /></div>
+            <p>{deviceCalendar.detail} Calendar entries use a 30-minute default length; calendar changes never sync back into FlowDay.</p>
+          </div>
+          <div className="permission-row-actions">
+            <button type="button" className="permission-row-action" disabled={!!busy} onClick={handleDeviceCalendarSync}>
+              {busy === 'device-calendar' ? 'Syncing…' : state.settings?.calendarSyncEnabled ? 'Sync now' : runtime.isNative && runtime.platform === 'android' && deviceCalendar.status !== 'fallback' ? 'Enable sync' : 'Download .ics'}
+            </button>
+            <button type="button" className="permission-row-action permission-row-action-secondary" disabled={!!busy} onClick={exportCalendarFile}>.ics file</button>
+            {state.settings?.calendarSyncEnabled && <button type="button" className="permission-row-action permission-row-action-secondary" disabled={!!busy} onClick={pauseDeviceCalendarSync}>Pause auto-sync</button>}
+          </div>
         </article>
 
         <article className="permission-row">

@@ -24,9 +24,7 @@ function MonthSnapshot({ summary, workRhythm, month }) {
         <div><b>{summary.commuteMinutes === null ? '—' : formatDuration(summary.commuteMinutes)}</b><small>commute · est.</small></div>
         <div><b>{summary.scheduledBlockCount}</b><small>scheduled blocks</small></div>
       </div>
-      <div className="month-summary-foot"><Icon name="clock" size={13} /><span>{commuteNote}</span><i />
-        <b>{formatDuration(summary.scheduledMinutes)} scheduled</b>
-      </div>
+      <div className="month-summary-foot"><Icon name="clock" size={13} /><span>{commuteNote}</span></div>
     </section>
   );
 }
@@ -40,7 +38,7 @@ function MonthPreview({ tasks, month, profile }) {
         {dates.map((date) => {
           const dayItems = tasksForDate(tasks, date).sort(compareTaskStart);
           const offDay = isWeekendDate(date, profile);
-          const dayLabel = new Date(`${date}T12:00:00`).toLocaleDateString('en-US', { weekday: 'short' });
+          const dayLabel = new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short' });
           return (
             <details className="month-preview-day" key={date}>
               <summary>

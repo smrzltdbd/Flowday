@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   autoPriorityForTask, calcMetrics, compareTaskStart, fmtTime, generateMonthSchedule, generateRoutine,
-  isValidDateString, isValidTimeString, materializeHealth, nextPriority, normalizePriority, summarizeMonthSchedule, tasksForDate,
+  isTaskStartInPast, isValidDateString, isValidTimeString, localDateTimeFromParts, materializeHealth,
+  nextPriority, normalizePriority, summarizeMonthSchedule, tasksForDate,
 } from '../src/lib/engine.js';
 
 const profile = { age: 34, sex: 'female', heightCm: 166, weightKg: 64, goal: 'desk', weekendDays: [0, 6], onboarded: true };
@@ -30,7 +31,7 @@ test('calendar date and time helpers tolerate empty or malformed saved task valu
 
   const summary = summarizeMonthSchedule(mixed, '2026-12', profile);
   assert.equal(summary.scheduledBlockCount, 2);
-  assert.equal(summary.scheduledMinutes, 60);
+  assert.equal(Object.hasOwn(summary, 'scheduledMinutes'), false);
 
   const metrics = calcMetrics(profile);
   const routine = generateRoutine(profile, metrics);
@@ -42,6 +43,18 @@ test('calendar date and time helpers tolerate empty or malformed saved task valu
   assert.ok(generated.some((task) => task.id === 'bad-date'));
   assert.ok(generated.some((task) => task.id === 'bad-time'));
   assert.ok(generated.some((task) => task.generatedBy === 'auto-month' && task.date === '2026-12-14'));
+  assert.ok(generated.every((task) => !Object.hasOwn(task, 'end')));
+});
+
+test('local start validation rejects malformed, past and device-normalized date-time values', () => {
+  const now = new Date(2026, 11, 14, 9, 30, 0);
+  assert.ok(localDateTimeFromParts('2026-12-14', '09:31') instanceof Date);
+  assert.equal(localDateTimeFromParts('2026-02-30', '09:31'), null);
+  assert.equal(localDateTimeFromParts('2026-12-14', '25:00'), null);
+  assert.equal(isTaskStartInPast('2026-12-14', '09:31', now), false);
+  assert.equal(isTaskStartInPast('2026-12-14', '09:30', now), true);
+  assert.equal(isTaskStartInPast('2026-12-14', 'invalid', now), true);
+  assert.equal(isTaskStartInPast('2026-02-30', '09:31', now), true);
 });
 
 test('routine health items materialize on selected historical dates and ignore invalid dates', () => {

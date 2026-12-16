@@ -74,7 +74,7 @@ export default function TaskCard({ task, isNow = false, onToggle, onSnooze, onEd
             </span>
             <span className="task-sub">{task.detail || (health ? 'Health habit' : 'Personal task')} · {health ? 'HEALTH' : 'TASK'}</span>
           </span>
-          <span className="task-time">{fmtTime(task.start)}<br /><span className="faint" style={{ fontSize: 10.5 }}>{fmtTime(task.end)}</span></span>
+          <span className="task-time">{fmtTime(task.start)}</span>
           <button
             type="button"
             className={`check ${task.done ? 'on' : ''}`}

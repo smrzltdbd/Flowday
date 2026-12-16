@@ -3,6 +3,9 @@
   "appName": "FlowDay",
   "webDir": "dist",
   "backgroundColor": "#050505",
+  "android": {
+    "adjustMarginsForEdgeToEdge": "auto"
+  },
   "ios": {
     "contentInset": "always"
   },
@@ -13,8 +16,8 @@
       "backgroundColor": "#050505",
       "androidScaleType": "CENTER_INSIDE",
       "showSpinner": false,
-      "splashFullScreen": true,
-      "splashImmersive": true
+      "splashFullScreen": false,
+      "splashImmersive": false
     },
     "LocalNotifications": {
       "smallIcon": "ic_stat_flowday",

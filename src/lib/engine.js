@@ -228,12 +228,48 @@ export const tasksForDate = (tasks, date) => {
   return tasks.filter((task) => task && typeof task === 'object' && isValidDateString(task.date) && task.date === date);
 };
 export const minToTime = (min) => Number.isFinite(Number(min)) ? `${pad(Math.floor(Number(min) / 60) % 24)}:${pad(Number(min) % 60)}` : '00:00';
+
+/** Construct a device-local date/time without accepting dates normalized through a DST gap. */
+export function localDateTimeFromParts(dateStr, timeStr) {
+  if (!isValidDateString(dateStr) || !isValidTimeString(timeStr)) return null;
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const [hour, minute] = timeStr.split(':').map(Number);
+  const result = new Date(year, month - 1, day, hour, minute, 0, 0);
+  if (!Number.isFinite(result.getTime())
+    || result.getFullYear() !== year || result.getMonth() !== month - 1 || result.getDate() !== day
+    || result.getHours() !== hour || result.getMinutes() !== minute) return null;
+  return result;
+}
+
+export function nextTaskStart(now = new Date()) {
+  const current = now instanceof Date ? new Date(now.getTime()) : new Date(now);
+  if (!Number.isFinite(current.getTime())) return { date: todayStr(), start: '09:00' };
+  const minutes = current.getHours() * 60 + current.getMinutes();
+  const next = Math.floor(minutes / 30) * 30 + 30;
+  return {
+    date: next >= 1440 ? addDays(toDateStr(current), 1) : toDateStr(current),
+    start: minToTime(next % 1440),
+  };
+}
+
+export function isTaskStartInPast(dateStr, timeStr, now = new Date()) {
+  const start = localDateTimeFromParts(dateStr, timeStr);
+  const current = now instanceof Date ? now : new Date(now);
+  return !start || !Number.isFinite(current.getTime()) || start.getTime() <= current.getTime();
+}
+
+export const stripTaskEnd = (task) => {
+  if (!task || typeof task !== 'object' || Array.isArray(task)) return task;
+  const remaining = { ...task };
+  delete remaining.end;
+  return remaining;
+};
+
 export const fmtTime = (t) => {
   if (!isValidTimeString(t)) return '—';
-  let [h, m] = t.split(':').map(Number);
-  const ap = h >= 12 ? 'PM' : 'AM';
-  h = h % 12 || 12;
-  return `${h}:${pad(m)} ${ap}`;
+  const [hour, minute] = t.split(':').map(Number);
+  const localTime = new Date(2000, 0, 1, hour, minute, 0, 0);
+  return localTime.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 };
 export const formatDuration = (minutes) => {
   if (!Number.isFinite(Number(minutes))) return '—';
@@ -247,7 +283,7 @@ export const formatDuration = (minutes) => {
 export const fmtDateLong = (dateStr) => {
   if (!isValidDateString(dateStr)) return 'Date unavailable';
   const d = new Date(dateStr + 'T12:00:00');
-  return d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+  return d.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
 };
 export const greeting = () => {
   const h = new Date().getHours();
@@ -557,16 +593,9 @@ export function summarizeMonthSchedule(tasks, month, profile, workRhythm = null)
   const prefix = `${month}-`;
   const monthTasks = (Array.isArray(tasks) ? tasks : []).filter((task) => task && typeof task === 'object'
     && isValidDateString(task.date) && task.date.startsWith(prefix));
-  const scheduledMinutes = monthTasks.reduce((total, task) => {
-    if (!isValidTimeString(task.start) || !isValidTimeString(task.end)) return total;
-    const start = timeToMin(task.start);
-    let end = timeToMin(task.end);
-    if (end <= start) end += 1440;
-    return total + Math.min(1440, end - start);
-  }, 0);
   return {
     workdays, offDays, commuteOneWayMinutes, commuteMinutes,
-    scheduledBlockCount: monthTasks.length, scheduledMinutes,
+    scheduledBlockCount: monthTasks.length,
   };
 }
 
@@ -579,16 +608,16 @@ export function clearGeneratedMonth(tasks, month) {
 }
 
 const taskInterval = (task) => {
-  if (!isValidTimeString(task?.start) || !isValidTimeString(task?.end)) return null;
+  if (!isValidTimeString(task?.start)) return null;
   const start = timeToMin(task.start);
-  let end = timeToMin(task.end);
-  if (end <= start) end += 1440;
-  return { start, end: Math.min(1440, end) };
+  // Start-only user items reserve a modest 30-minute planning slot during
+  // auto-generation. This collision window is internal and is never persisted.
+  return { start, blockEnd: Math.min(1440, start + 30) };
 };
 
-const intervalOverlaps = (start, end, busy) => {
-  const visibleEnd = Math.min(1440, end);
-  return busy.some((interval) => start < interval.end && visibleEnd > interval.start);
+const intervalOverlaps = (start, blockEnd, busy) => {
+  const visibleEnd = Math.min(1440, blockEnd);
+  return busy.some((interval) => start < interval.blockEnd && visibleEnd > interval.start);
 };
 
 const titleKey = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -616,10 +645,10 @@ function firstFreeSlot(windowStart, windowEnd, duration, busy) {
   return null;
 }
 
-function makeMonthTask(month, date, id, item, start, duration, generatedSource = undefined) {
+function makeMonthTask(month, date, id, item, start, generatedSource = undefined) {
   return {
     id, title: item.title, detail: item.detail || '', icon: item.icon || (item.kind === 'health' ? 'heart' : 'focus'),
-    kind: item.kind || 'task', date, start: minToTime(start), end: minToTime(start + duration),
+    kind: item.kind || 'task', date, start: minToTime(start),
     priority: item.priority || 'normal', reminder: item.reminder || (item.kind === 'task' ? '10' : 'none'),
     category: item.category || (item.kind === 'health' ? 'Health routine' : 'Planned task'),
     taskRingtone: item.taskRingtone || 'default', done: false, createdAt: Date.now(),
@@ -665,7 +694,9 @@ function isEndOfWorkweek(date, profile) {
  */
 export function generateMonthSchedule(tasks, profile, metrics, routine, month, officeWakeUp = null, workRhythm = null) {
   const dates = monthDateStrings(month);
-  const existingTasks = (Array.isArray(tasks) ? tasks : []).filter((task) => task && typeof task === 'object' && !Array.isArray(task));
+  const existingTasks = (Array.isArray(tasks) ? tasks : [])
+    .filter((task) => task && typeof task === 'object' && !Array.isArray(task))
+    .map(stripTaskEnd);
   if (!dates.length || !profile) return existingTasks;
   const dateSet = new Set(dates);
   const isLegacyRoutine = (task) => task?.kind === 'health' && isValidDateString(task.date) && task.id?.startsWith(`h-${task.date}-`);
@@ -717,19 +748,19 @@ export function generateMonthSchedule(tasks, profile, metrics, routine, month, o
       if (start === null) return;
       const id = `gm-${date}-${item.generatedType === 'office' ? 'office' : item.generatedType === 'offday' ? 'offday' : 'health'}-${healthIndex++}`;
       const generatedSource = item.generatedType === 'office' || item.generatedType === 'offday' ? undefined : sourceMarker;
-      const task = makeMonthTask(month, date, id, item, start, duration, generatedSource);
+      const task = makeMonthTask(month, date, id, item, start, generatedSource);
       task.generatedType = item.generatedType || 'routine';
       generated.push(task);
-      occupied.push({ start, end: Math.min(1440, start + duration) });
+      occupied.push({ start, blockEnd: Math.min(1440, start + duration) });
     });
 
     const placeEvent = (id, item, preferred, duration, minShift = 120) => {
       if (duplicateTitle(item.title)) return null;
       const start = nearbyFreeSlot(preferred, duration, occupied, minShift);
       if (start === null) return null;
-      const task = makeMonthTask(month, date, id, item, start, duration);
+      const task = makeMonthTask(month, date, id, item, start);
       generated.push(task);
-      occupied.push({ start, end: Math.min(1440, start + duration) });
+      occupied.push({ start, blockEnd: Math.min(1440, start + duration) });
       return task;
     };
 
@@ -755,7 +786,7 @@ export function generateMonthSchedule(tasks, profile, metrics, routine, month, o
           const task = makeMonthTask(month, date, `gm-${date}-focus-am`, {
             title: 'Focused work block', detail: focusDetail, icon: 'focus', kind: 'task',
           }, morningSlot, 50);
-          generated.push(task); occupied.push({ start: morningSlot, end: morningSlot + 50 });
+          generated.push(task); occupied.push({ start: morningSlot, blockEnd: morningSlot + 50 });
         }
         const afternoonStart = lunch + 35;
         const afternoonSlot = firstFreeSlot(afternoonStart, 17 * 60 + 30, 50, occupied);
@@ -763,7 +794,7 @@ export function generateMonthSchedule(tasks, profile, metrics, routine, month, o
           const task = makeMonthTask(month, date, `gm-${date}-focus-pm`, {
             title: 'Focused work block', detail: focusDetail, icon: 'focus', kind: 'task',
           }, afternoonSlot, 50);
-          generated.push(task); occupied.push({ start: afternoonSlot, end: afternoonSlot + 50 });
+          generated.push(task); occupied.push({ start: afternoonSlot, blockEnd: afternoonSlot + 50 });
         }
       }
 
@@ -789,7 +820,9 @@ export function generateMonthSchedule(tasks, profile, metrics, routine, month, o
 
 // Materialise health routine items as concrete tasks for a date
 export function materializeHealth(tasks, dateStr, routine) {
-  const existingTasks = (Array.isArray(tasks) ? tasks : []).filter((task) => task && typeof task === 'object' && !Array.isArray(task));
+  const existingTasks = (Array.isArray(tasks) ? tasks : [])
+    .filter((task) => task && typeof task === 'object' && !Array.isArray(task))
+    .map(stripTaskEnd);
   if (!isValidDateString(dateStr) || !Array.isArray(routine)) return existingTasks;
   const existing = new Set(existingTasks.map((task) => task.id));
   const fresh = [];
@@ -797,10 +830,9 @@ export function materializeHealth(tasks, dateStr, routine) {
     if (!item || !isValidTimeString(item.time)) return;
     const id = `h-${dateStr}-${item.time}-${index}`;
     if (!existing.has(id)) {
-      const duration = Number.isFinite(Number(item.dur)) ? Math.max(1, Number(item.dur)) : 5;
       fresh.push({
         id, title: item.title || 'Health routine', detail: item.detail || '', icon: item.icon || 'heart', kind: 'health',
-        date: dateStr, start: item.time, end: minToTime(timeToMin(item.time) + duration),
+        date: dateStr, start: item.time,
         priority: 'medium', reminder: 'none', done: false, createdAt: Date.now(),
       });
     }
@@ -811,23 +843,24 @@ export function materializeHealth(tasks, dateStr, routine) {
 // ---------- Natural-language quick entry ----------
 // Handles examples like “Call client tomorrow at 3pm”, “Lunch Friday 12:30” and “Gym in 2 hours”.
 export function parseQuickEntry(raw, now = new Date()) {
-  let text = raw.trim();
+  const current = now instanceof Date ? new Date(now.getTime()) : new Date(now);
+  if (!Number.isFinite(current.getTime())) return { title: String(raw || '').trim() || 'New task', ...nextTaskStart() };
+  let text = String(raw || '').trim();
   const lower = text.toLowerCase();
-  let date = toDateStr(now);
+  let date = toDateStr(current);
   let start = null;
-  let end = null;
 
   // Relative dates: check the longer phrase before the word “tomorrow”.
   if (/\bday after tomorrow\b/.test(lower)) {
-    date = addDays(toDateStr(now), 2);
+    date = addDays(toDateStr(current), 2);
     text = text.replace(/\bday after tomorrow\b/i, '');
   } else if (/\btomorrow\b/.test(lower)) {
-    date = addDays(toDateStr(now), 1);
+    date = addDays(toDateStr(current), 1);
     text = text.replace(/\btomorrow\b/i, '');
   }
   const inDays = text.match(/\bin (\d+)\s*days?\b/i);
   if (inDays) {
-    date = addDays(toDateStr(now), parseInt(inDays[1], 10));
+    date = addDays(toDateStr(current), parseInt(inDays[1], 10));
     text = text.replace(inDays[0], '');
   }
 
@@ -837,9 +870,9 @@ export function parseQuickEntry(raw, now = new Date()) {
     const re = new RegExp(`\\b(?:next\\s+)?${days[i]}\\b`, 'i');
     const match = text.match(re);
     if (!match) continue;
-    let diff = (i - now.getDay() + 7) % 7;
+    let diff = (i - current.getDay() + 7) % 7;
     if (diff === 0 || /^next\s/i.test(match[0])) diff += 7;
-    date = addDays(toDateStr(now), diff);
+    date = addDays(toDateStr(current), diff);
     text = text.replace(re, '');
     break;
   }
@@ -848,28 +881,31 @@ export function parseQuickEntry(raw, now = new Date()) {
   const relative = text.match(/\bin (\d+)\s*(hours?|hrs?|minutes?|mins?)\b/i);
   if (relative) {
     const amount = parseInt(relative[1], 10);
-    const mins = /^h/i.test(relative[2]) ? amount * 60 : amount;
-    const d = new Date(now.getTime() + mins * 60000);
-    date = toDateStr(d);
-    start = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const minutes = /^h/i.test(relative[2]) ? amount * 60 : amount;
+    const target = new Date(current.getTime() + minutes * 60000);
+    date = toDateStr(target);
+    start = `${pad(target.getHours())}:${pad(target.getMinutes())}`;
     text = text.replace(relative[0], '');
   }
 
-  // Time range first so its end time is not mistaken for a separate task title.
+  const convertTime = (hour, minute, meridiem) => {
+    let hours = parseInt(hour, 10);
+    const minutes = parseInt(minute || '0', 10);
+    const suffix = String(meridiem || '').toLowerCase();
+    if (suffix === 'pm' && hours < 12) hours += 12;
+    if (suffix === 'am' && hours === 12) hours = 0;
+    if (!suffix && hours < 8) hours += 12; // “at 3” is more likely 3pm than 3am for a task.
+    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+    return `${pad(hours)}:${pad(minutes)}`;
+  };
+
+  // A written range contributes only its first time; FlowDay schedules starts only.
   const rangeRe = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:-|to)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i;
   const range = text.match(rangeRe);
   if (range) {
-    const ap1 = (range[3] || range[6] || '').toLowerCase();
-    const ap2 = (range[6] || range[3] || '').toLowerCase();
-    const convert = (hour, minute, ap) => {
-      let h = parseInt(hour, 10);
-      if (ap === 'pm' && h < 12) h += 12;
-      if (ap === 'am' && h === 12) h = 0;
-      return `${pad(h)}:${pad(parseInt(minute || '0', 10))}`;
-    };
-    start = start || convert(range[1], range[2], ap1);
-    end = convert(range[4], range[5], ap2);
-    text = text.replace(rangeRe, '');
+    const meridiem = (range[3] || range[6] || '').toLowerCase();
+    start = start || convertTime(range[1], range[2], meridiem);
+    text = text.replace(rangeRe, ' ');
   }
 
   // Explicit start time: 3pm, 3:30 pm, 15:00, or “at 9”.
@@ -877,21 +913,18 @@ export function parseQuickEntry(raw, now = new Date()) {
     const timeRe = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i;
     const match = text.match(timeRe);
     if (match) {
-      let h = parseInt(match[1], 10);
-      const minute = parseInt(match[2] || '0', 10);
-      const ap = (match[3] || '').toLowerCase();
-      if (ap === 'pm' && h < 12) h += 12;
-      if (ap === 'am' && h === 12) h = 0;
-      if (!ap && h < 8) h += 12; // “at 3” is more likely 3pm than 3am for a task.
-      start = `${pad(h)}:${pad(minute)}`;
-      text = text.replace(timeRe, '');
+      start = convertTime(match[1], match[2], match[3]);
+      text = text.replace(timeRe, ' ');
     }
   }
 
   text = text.replace(/\b(today|at)\b/gi, '').replace(/[,]/g, ' ').replace(/\s{2,}/g, ' ').trim();
-  if (!start) start = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-  if (!end) end = minToTime(timeToMin(start) + 60);
-  return { title: text || 'New task', date, start, end };
+  if (!start) {
+    const suggestion = nextTaskStart(current);
+    start = suggestion.start;
+    if (date === toDateStr(current)) date = suggestion.date;
+  }
+  return { title: text || 'New task', date, start };
 }
 
 // ---------- Demo seed ----------
@@ -900,20 +933,20 @@ export function seedDemo() {
   const metrics = calcMetrics(profile);
   const routine = generateRoutine(profile, metrics);
   const t = todayStr(), tm = addDays(t, 1);
-  const mk = (id, title, date, start, end, priority = 'normal', detail = '') => ({
-    id, title, date, start, end, priority, reminder: '10', done: false, kind: 'task', detail, createdAt: Date.now(),
+  const mk = (id, title, date, start, priority = 'normal', detail = '') => ({
+    id, title, date, start, priority, reminder: '10', done: false, kind: 'task', detail, createdAt: Date.now(),
   });
   let tasks = [
-    mk('d1', 'Team standup', t, '09:30', '09:45', 'normal', 'Zoom — sprint board'),
-    mk('d2', 'Deep work: Q3 report', t, '10:00', '12:00', 'high', 'Draft sections 2–3'),
-    mk('d3', 'Client call — Acme Corp', t, '15:00', '15:45', 'high', 'Renewal discussion'),
-    mk('d4', 'Inbox zero + admin', t, '16:30', '17:15'),
-    mk('d5', 'Evening walk', t, '18:30', '19:00', 'normal', '30 min, no phone'),
-    mk('d6', 'Read 20 pages', t, '21:00', '21:30'),
-    mk('d7', 'Prepare tomorrow’s priorities', tm, '08:00', '08:20'),
-    mk('d8', 'Dentist appointment', tm, '11:00', '12:00', 'high'),
-    mk('d9', 'Design review with product', tm, '14:00', '15:00'),
-    mk('d10', 'Gym — upper body', tm, '18:00', '19:00'),
+    mk('d1', 'Team standup', t, '09:30', 'normal', 'Zoom — sprint board'),
+    mk('d2', 'Deep work: Q3 report', t, '10:00', 'high', 'Draft sections 2–3'),
+    mk('d3', 'Client call — Acme Corp', t, '15:00', 'high', 'Renewal discussion'),
+    mk('d4', 'Inbox zero + admin', t, '16:30'),
+    mk('d5', 'Evening walk', t, '18:30', 'normal', '30 min, no phone'),
+    mk('d6', 'Read 20 pages', t, '21:00'),
+    mk('d7', 'Prepare tomorrow’s priorities', tm, '08:00'),
+    mk('d8', 'Dentist appointment', tm, '11:00', 'high'),
+    mk('d9', 'Design review with product', tm, '14:00'),
+    mk('d10', 'Gym — upper body', tm, '18:00'),
   ];
   tasks = materializeHealth(tasks, t, generateRoutineForDate(profile, metrics, t, 0, routine));
   tasks = materializeHealth(tasks, tm, generateRoutineForDate(profile, metrics, tm, 0, routine));

@@ -43,9 +43,9 @@ export default function WeekStrip({ selectedDate, onSelect, tasks, profile, rout
               key={date}
               className={`day-pill ${activeDate === date ? 'selected' : ''} ${date === today ? 'today-ring' : ''}`}
               onClick={() => onSelect(date)}
-              aria-label={`${x.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}${date === today ? ', today' : ''}${count ? `, ${count} scheduled items` : ''}`}
+              aria-label={`${x.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}${date === today ? ', today' : ''}${count ? `, ${count} scheduled items` : ''}`}
             >
-              <span className="dow">{x.toLocaleDateString('en-US', { weekday: 'short' })}</span>
+              <span className="dow">{x.toLocaleDateString(undefined, { weekday: 'short' })}</span>
               <span className="dnum">{x.getDate()}</span>
               <span className={`has-dot ${weekend ? 'ring' : ''}`} style={{ opacity: count ? 1 : 0 }} />
             </button>

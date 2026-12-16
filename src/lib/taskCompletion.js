@@ -1,4 +1,4 @@
-import { addDays, todayStr, isValidDateString, isValidTimeString } from './engine.js';
+import { addDays, isValidDateString, localDateTimeFromParts, todayStr } from './engine.js';
 
 const MAX_MISSED_ITEMS = 100;
 const MAX_EXPIRED_HEALTH_DATES = 730;
@@ -8,19 +8,16 @@ function findTask(tasks, taskId) {
   return (Array.isArray(tasks) ? tasks : []).find((task) => String(task?.id) === String(taskId)) || null;
 }
 
-function taskEndAt(task) {
-  if (!isValidDateString(task?.date) || !isValidTimeString(task?.start) || !isValidTimeString(task?.end)) return null;
-  const start = new Date(`${task.date}T${task.start}:00`);
-  const end = new Date(`${task.date}T${task.end}:00`);
-  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return null;
-  if (end.getTime() <= start.getTime()) end.setDate(end.getDate() + 1);
-  return Number.isFinite(end.getTime()) ? end : null;
+const MISSED_AFTER_START_MS = 10 * 60 * 1000;
+
+function taskMissedAt(task) {
+  const start = localDateTimeFromParts(task?.date, task?.start);
+  return start ? start.getTime() + MISSED_AFTER_START_MS : null;
 }
 
 /**
- * Remove unfinished task occurrences after their scheduled end, while preserving
- * a durable missed-item summary and health-routine date tombstones. Completed
- * history is never removed by this cleanup.
+ * Move unfinished occurrences to Missed Items exactly ten minutes after their
+ * device-local start time. Completed history is never removed by this cleanup.
  */
 export function expireUncompletedTasks(state, now = new Date()) {
   if (!state || !Array.isArray(state.tasks)) return state;
@@ -31,8 +28,8 @@ export function expireUncompletedTasks(state, now = new Date()) {
   const remaining = [];
   const expired = [];
   for (const task of state.tasks) {
-    const end = task?.done ? null : taskEndAt(task);
-    if (end && end.getTime() <= nowMs) expired.push(task);
+    const missedAt = task?.done ? null : taskMissedAt(task);
+    if (missedAt !== null && missedAt <= nowMs) expired.push(task);
     else remaining.push(task);
   }
   if (!expired.length) return state;
@@ -53,7 +50,6 @@ export function expireUncompletedTasks(state, now = new Date()) {
         detail: String(task.detail || ''),
         date: task.date,
         start: task.start,
-        end: task.end,
         kind: task.kind === 'health' ? 'health' : 'task',
         priority: String(task.priority || 'medium'),
         missedAt,

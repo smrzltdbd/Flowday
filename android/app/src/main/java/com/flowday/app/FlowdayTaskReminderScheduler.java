@@ -58,7 +58,7 @@ final class FlowdayTaskReminderScheduler {
     private static final String DEFAULT_CHANNEL_ID = "flowday_reminders_sound_vibrate_v1";
     private static final String DEFAULT_HIGH_CHANNEL_ID = "flowday_high_sound_vibrate_v1";
     private static final long HIGH_ALERT_MAX_DURATION_MS = 5L * 60L * 1000L;
-    private static final long RESTORE_CATCH_UP_GRACE_MS = 10L * 60L * 1000L;
+    private static final long RESTORE_CATCH_UP_GRACE_MS = 60L * 1000L;
     private static final long RESTORE_MIN_DELAY_MS = 1500L;
     private static final Object STORE_LOCK = new Object();
     private static final String TAG = "FlowDayTaskReminder";

@@ -77,14 +77,14 @@ test('expired unfinished tasks move to the missed log while completed and future
   assert.strictEqual(expireUncompletedTasks(result, now), result);
 });
 
-test('overnight items expire after the next local-day end time, not at midnight', () => {
+test('start-only items move to Missed Items ten minutes after start regardless of legacy end values', () => {
   const state = stateWith([
-    { id: 'ended-overnight', date: '2026-12-14', start: '23:00', end: '01:00', done: false },
-    { id: 'still-running', date: '2026-12-14', start: '23:30', end: '02:00', done: false },
+    { id: 'first', date: '2026-12-14', start: '23:00', end: '01:00', done: false },
+    { id: 'second', date: '2026-12-14', start: '23:30', end: '02:00', done: false },
   ]);
-  const beforeEnd = expireUncompletedTasks(state, new Date(2026, 11, 15, 0, 30, 0));
-  assert.deepEqual(beforeEnd.tasks.map((task) => task.id), ['ended-overnight', 'still-running']);
-  const afterEnd = expireUncompletedTasks(beforeEnd, new Date(2026, 11, 15, 1, 0, 0));
-  assert.deepEqual(afterEnd.tasks.map((task) => task.id), ['still-running']);
-  assert.equal(afterEnd.missedItems[0].taskId, 'ended-overnight');
+  const beforeThreshold = expireUncompletedTasks(state, new Date(2026, 11, 14, 23, 9, 59));
+  assert.deepEqual(beforeThreshold.tasks.map((task) => task.id), ['first', 'second']);
+  const afterThreshold = expireUncompletedTasks(beforeThreshold, new Date(2026, 11, 14, 23, 40, 0));
+  assert.deepEqual(afterThreshold.tasks, []);
+  assert.deepEqual(afterThreshold.missedItems.map((item) => item.taskId), ['first', 'second']);
 });

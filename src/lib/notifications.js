@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
-import { addDays, fmtTime, isValidDateString, normalizePriority, officeWakeUpApplies, toDateStr } from './engine.js';
+import { addDays, fmtTime, localDateTimeFromParts, normalizePriority, officeWakeUpApplies, toDateStr } from './engine.js';
 import {
   ensureAndroidNotificationChannels, getAndroidReminderDiagnostics,
   scheduleAndroidConfirmTest, syncAndroidTaskReminders,
@@ -167,13 +167,9 @@ export function parseReminderOffset(reminder) {
 }
 
 export function getTaskReminderTriggerTime(task) {
-  if (!isValidDateString(task?.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(task?.start || ''))) return null;
-  const offset = parseReminderOffset(task.reminder);
-  if (offset == null) return null;
-  const due = new Date(`${task.date}T${task.start}:00`);
-  if (!Number.isFinite(due.getTime())) return null;
-  due.setMinutes(due.getMinutes() - offset);
-  return Number.isFinite(due.getTime()) ? due : null;
+  // Priority controls the alert behavior; all scheduled alerts begin at the
+  // device-local start time, independent of legacy reminder-offset fields.
+  return localDateTimeFromParts(task?.date, task?.start);
 }
 
 function localTimeString(date) {
@@ -206,10 +202,9 @@ export function buildReminderNotifications(state, {
     if (!task || task.done || task.id == null || String(task.id).trim() === '') continue;
     const priority = normalizePriority(task.priority);
     if (priority === 'low') continue;
-    const offset = parseReminderOffset(task.reminder);
     const due = getTaskReminderTriggerTime(task);
     if (!due || due.getTime() <= nowMs + 1000 || due.getTime() > horizonMs) continue;
-    const key = `task:${task.id}:${task.date}:${task.start}:${offset}`;
+    const key = `task:${task.id}:${task.date}:${task.start}`;
     const category = task.category || (task.kind === 'health' ? 'Health routine' : 'Routine reminder');
     const notification = {
       id: notificationId(key),

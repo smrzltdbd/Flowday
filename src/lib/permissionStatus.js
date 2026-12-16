@@ -4,6 +4,7 @@ import {
 } from './deviceBackup.js';
 import { ensureFlowdayLocalFolder } from './localFolder.js';
 import { inspectHealthConnection } from './healthConnect.js';
+import { readDeviceCalendarStatus } from './deviceCalendar.js';
 import { readExactAlarmPermission, readReminderQueueStatus, readSystemNotificationPermission } from './notifications.js';
 import { readAndroidSystemStatus, readBatteryOptimizationStatus } from './nativeSettings.js';
 
@@ -140,7 +141,7 @@ async function readCalendarAlarmStatus(runtime, notificationStatus) {
     const exact = await readExactAlarmPermission();
     return {
       ...exact,
-      detail: `${exact.detail || 'Exact-alarm status unavailable.'} FlowDay uses its own calendar and does not write events to the system calendar.`,
+      detail: exact.detail || 'Exact-alarm status unavailable. Device-calendar sync is controlled separately below.',
     };
   }
   if (runtime.isNative && runtime.platform === 'ios') {
@@ -151,7 +152,7 @@ async function readCalendarAlarmStatus(runtime, notificationStatus) {
   }
   return {
     status: 'fallback',
-    detail: 'No system Calendar/Alarm bridge is available here. Browser reminders require Flowday to remain open; system calendar events are not created.',
+    detail: 'Browser reminder timing is best-effort while FlowDay stays open. Device-calendar export is available separately as an .ics file.',
   };
 }
 
@@ -162,16 +163,17 @@ export async function readPermissionStatuses(storageStatus, appState = null) {
   const androidSystem = runtime.isNative && runtime.platform === 'android'
     ? await readAndroidSystemStatus()
     : { available: false };
-  const [localFolder, fileAccess, calendarAlarm, health, batteryOptimization, reminderQueue] = await Promise.all([
+  const [localFolder, fileAccess, calendarAlarm, deviceCalendar, health, batteryOptimization, reminderQueue] = await Promise.all([
     readLocalFolderStatus(runtime),
     readFileAccessStatus(runtime),
     readCalendarAlarmStatus(runtime, notifications),
+    readDeviceCalendarStatus(),
     inspectHealthConnection(),
     readBatteryOptimizationStatus(androidSystem),
     readReminderQueueStatus(appState),
   ]);
   return {
-    runtime, notifications, localData, localFolder, fileAccess, calendarAlarm,
+    runtime, notifications, localData, localFolder, fileAccess, calendarAlarm, deviceCalendar,
     batteryOptimization, reminderQueue, androidSystem, health,
   };
 }

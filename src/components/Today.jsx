@@ -5,7 +5,7 @@ import PriorityControl from './PriorityControl.jsx';
 import PermissionBanner from './PermissionBanner.jsx';
 import TaskCard from './TaskCard.jsx';
 import WeekStrip from './WeekStrip.jsx';
-import { compareTaskStart, fmtDateLong, fmtTime, greeting, isWeekendDate, parseQuickEntry, timeToMin, todayStr } from '../lib/engine.js';
+import { compareTaskStart, fmtDateLong, fmtTime, greeting, isWeekendDate, localDateTimeFromParts, parseQuickEntry, todayStr } from '../lib/engine.js';
 
 function CompletionRing({ tasks }) {
   const done = tasks.filter((t) => t.done).length;
@@ -51,7 +51,7 @@ function FocusCard({ task, label, onToggle, onSnooze, onEdit, onPriorityChange }
   );
   return (
     <div className="glass focus-card">
-      <div className="focus-top"><span className="tiny muted">{label}</span><span className="focus-time"><Icon name="clock" size={13} /> {fmtTime(task.start)} – {fmtTime(task.end)}</span></div>
+      <div className="focus-top"><span className="tiny muted">{label}</span><span className="focus-time"><Icon name="clock" size={13} /> {fmtTime(task.start)}</span></div>
       <div className="focus-main">
         <span className="focus-icon"><Icon name={task.icon || (task.kind === 'health' ? 'heart' : 'focus')} size={22} /></span>
         <div style={{ minWidth: 0, flex: 1 }}><h3>{task.title}</h3><p className="small muted" style={{ marginTop: 4 }}>{task.detail || (task.kind === 'health' ? 'Health habit' : 'Personal task')}</p></div>
@@ -128,20 +128,37 @@ function QuickEntry({ onCreate, showToast }) {
 export default function Today({ state, selectedDate, setSelectedDate, onOpenCalendar, onAdd, onEdit, onToggle, onSnooze, onPriorityChange, onEvening, onRebalance, showToast, currentTime, showPermissionsBanner, onOpenPermissions, onDismissPermissions, onDismissMissed, onClearMissed }) {
   const isToday = selectedDate === todayStr();
   const selectedTasks = useMemo(() => state.tasks.filter((t) => t.date === selectedDate).sort(compareTaskStart), [state.tasks, selectedDate]);
-  const nowMin = currentTime.getHours() * 60 + currentTime.getMinutes();
-  const openPast = selectedTasks.filter((t) => timeToMin(t.end) <= nowMin && !t.done);
-  const active = selectedTasks.find((t) => !t.done && timeToMin(t.start) <= nowMin && timeToMin(t.end) > nowMin);
-  const next = selectedTasks.find((t) => !t.done && timeToMin(t.start) > nowMin);
-  const focusTask = isToday ? (openPast[0] || active || next) : selectedTasks.find((t) => !t.done) || selectedTasks[0];
-  const focusLabel = !isToday ? 'YOUR NEXT MOMENT' : openPast.length ? 'NEEDS A MOMENT' : active ? 'HAPPENING NOW' : next ? 'UP NEXT' : selectedTasks.length ? 'DAY COMPLETE' : 'YOUR DAY';
+  const nowMs = currentTime.getTime();
+  const graceMs = 10 * 60 * 1000;
+  const startAt = (task) => localDateTimeFromParts(task.date, task.start);
+  const openPast = selectedTasks.filter((task) => {
+    if (task.done) return false;
+    const scheduledStart = startAt(task);
+    return scheduledStart && scheduledStart.getTime() <= nowMs && nowMs - scheduledStart.getTime() < graceMs;
+  });
+  const active = openPast.find((task) => Math.floor(startAt(task).getTime() / 60_000) === Math.floor(nowMs / 60_000));
+  const next = selectedTasks.find((task) => {
+    const scheduledStart = startAt(task);
+    return !task.done && scheduledStart && scheduledStart.getTime() > nowMs;
+  });
+  const focusTask = isToday ? (openPast[0] || next) : selectedTasks.find((task) => !task.done) || selectedTasks[0];
+  const focusLabel = !isToday ? 'YOUR NEXT MOMENT' : active ? 'HAPPENING NOW' : openPast.length ? 'NEEDS A MOMENT' : next ? 'UP NEXT' : selectedTasks.length ? 'DAY COMPLETE' : 'YOUR DAY';
   const focus = selectedTasks.length ? focusTask : null;
 
   const visible = isToday
-    ? selectedTasks.filter((t) => timeToMin(t.end) > nowMin || t.done && timeToMin(t.start) >= nowMin)
+    ? selectedTasks.filter((task) => {
+      const scheduledStart = startAt(task);
+      if (!scheduledStart || scheduledStart.getTime() >= nowMs) return true;
+      return !task.done && nowMs - scheduledStart.getTime() < graceMs;
+    })
     : selectedTasks;
-  const earlier = isToday ? selectedTasks.filter((t) => timeToMin(t.end) <= nowMin) : [];
+  const earlier = isToday ? selectedTasks.filter((task) => {
+    const scheduledStart = startAt(task);
+    if (!scheduledStart || scheduledStart.getTime() >= nowMs) return false;
+    return task.done || nowMs - scheduledStart.getTime() >= graceMs;
+  }) : [];
 
-  const onCreateQuick = (parsed) => onAdd({ ...parsed, priority: 'medium', reminder: '10', kind: 'task' });
+  const onCreateQuick = (parsed) => onAdd({ ...parsed, priority: 'medium', kind: 'task' });
 
   return (
     <div className="screen" key="today">
