@@ -1,10 +1,12 @@
-const CACHE = 'flowday-shell-v5';
+const CACHE = 'flowday-shell-v6';
 const CORE_ASSETS = [
   '/',
   '/index.html',
   '/manifest.json',
   '/manifest.webmanifest',
   '/icon.svg',
+  '/flowday-logo.png',
+  '/favicon.png',
   '/icon-192.png',
   '/icon-512.png',
   '/icon-maskable.png',

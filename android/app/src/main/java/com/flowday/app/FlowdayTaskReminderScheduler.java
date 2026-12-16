@@ -13,6 +13,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
@@ -21,12 +22,16 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.InputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 
 /**
- * Android-only task reminder scheduling and durable notification-action storage.
- * The BroadcastReceiver path is independent of the Capacitor Activity/WebView.
+ * Android-only scheduling for FlowDay task/routine and daily wake-up reminders,
+ * plus durable notification-action storage. This path is independent of the WebView.
  */
 final class FlowdayTaskReminderScheduler {
     static final String ACTION_SHOW_TASK_REMINDER = "com.flowday.app.action.SHOW_TASK_REMINDER";
@@ -43,11 +48,18 @@ final class FlowdayTaskReminderScheduler {
     static final String EXTRA_DUE_AT = "flowday_notification_due_at";
     static final String EXTRA_EVENT_ID = "flowday_completion_event_id";
     static final String EXTRA_TEST_ONLY = "flowday_test_only";
+    static final String EXTRA_REMINDER_TYPE = "flowday_reminder_type";
+    static final String EXTRA_REMINDER_DATE = "flowday_reminder_date";
+    static final String EXTRA_REMINDER_TIME = "flowday_reminder_time";
 
     private static final String PREFS_NAME = "flowday_background_notifications";
     private static final String KEY_TASK_REMINDERS = "scheduled_task_reminders";
     private static final String KEY_PENDING_COMPLETIONS = "pending_task_completions";
     private static final String DEFAULT_CHANNEL_ID = "flowday_reminders_sound_vibrate_v1";
+    private static final String DEFAULT_HIGH_CHANNEL_ID = "flowday_high_sound_vibrate_v1";
+    private static final long HIGH_ALERT_MAX_DURATION_MS = 5L * 60L * 1000L;
+    private static final long RESTORE_CATCH_UP_GRACE_MS = 10L * 60L * 1000L;
+    private static final long RESTORE_MIN_DELAY_MS = 1500L;
     private static final Object STORE_LOCK = new Object();
     private static final String TAG = "FlowDayTaskReminder";
 
@@ -64,11 +76,15 @@ final class FlowdayTaskReminderScheduler {
             JSONObject raw = source.optJSONObject(index);
             if (raw == null) continue;
             int id = raw.optInt("id", -1);
+            String type = "wake".equals(raw.optString("type", "task")) ? "wake" : "task";
             String taskId = raw.optString("taskId", "").trim();
+            String priority = raw.optString("priority", "medium").trim().toLowerCase(Locale.US);
             long at = raw.optLong("at", 0L);
-            if (id <= 0 || taskId.isEmpty() || at <= now + 1000 || !seenIds.add(id)) continue;
+            if (id <= 0 || ("task".equals(type) && taskId.isEmpty())
+                || ("task".equals(type) && "low".equals(priority))
+                || at <= now + 1000 || !seenIds.add(id)) continue;
 
-            JSONObject reminder = normalizeReminder(raw, id, taskId, at, false);
+            JSONObject reminder = normalizeReminder(raw, id, taskId, type, at, false);
             next.put(reminder);
         }
 
@@ -114,7 +130,8 @@ final class FlowdayTaskReminderScheduler {
             raw.put("body", body == null ? "Priority High · test only" : body);
             raw.put("priority", priority == null ? "high" : priority);
             raw.put("channelId", channelId == null ? "" : channelId);
-            JSONObject reminder = normalizeReminder(raw, id, taskId.trim(), at, true);
+            raw.put("type", "task");
+            JSONObject reminder = normalizeReminder(raw, id, taskId.trim(), "task", at, true);
             return scheduleAlarm(context, reminder) ? 1 : 0;
         } catch (JSONException exception) {
             Log.e(TAG, "Could not build test task reminder", exception);
@@ -157,13 +174,34 @@ final class FlowdayTaskReminderScheduler {
             long now = System.currentTimeMillis();
             for (int index = 0; index < stored.length(); index++) {
                 JSONObject reminder = stored.optJSONObject(index);
-                if (reminder == null || reminder.optLong("at", 0L) <= now + 1000) continue;
-                future.put(reminder);
+                if (reminder == null) continue;
+                long dueAt = localTriggerAt(reminder);
+                long at = dueAt;
+                if (dueAt <= 0 || "low".equalsIgnoreCase(reminder.optString("priority", "medium"))) continue;
+                if (at <= now + 1000) {
+                    long overdueBy = now - at;
+                    long catchUpGrace = "high".equalsIgnoreCase(reminder.optString("priority", "medium"))
+                        || "wake".equals(reminder.optString("type", "task"))
+                        ? HIGH_ALERT_MAX_DURATION_MS : RESTORE_CATCH_UP_GRACE_MS;
+                    if (overdueBy > catchUpGrace) continue;
+                    at = now + RESTORE_MIN_DELAY_MS;
+                }
+                try {
+                    reminder.put("dueAt", dueAt);
+                    reminder.put("at", at);
+                    future.put(reminder);
+                } catch (JSONException exception) {
+                    Log.w(TAG, "Could not update restored reminder time", exception);
+                }
             }
+            // Save the canonical replacement before restoring alarms. Cancel the
+            // old PendingIntents as well, because this method also handles clock,
+            // time-zone, exact-alarm-permission, and app-update broadcasts.
             if (!preferences.edit().putString(KEY_TASK_REMINDERS, future.toString()).commit()) {
-                Log.e(TAG, "Could not persist restored FlowDay task reminder schedule");
+                Log.e(TAG, "Could not persist restored FlowDay reminder schedule");
                 return;
             }
+            cancelStoredReminders(context, stored);
             for (int index = 0; index < future.length(); index++) {
                 JSONObject reminder = future.optJSONObject(index);
                 if (reminder != null) scheduleAlarm(context, reminder);
@@ -171,62 +209,123 @@ final class FlowdayTaskReminderScheduler {
         }
     }
 
+    static JSONObject getReminderDiagnostics(Context context) throws JSONException {
+        synchronized (STORE_LOCK) {
+            JSONArray stored = parseArray(preferences(context).getString(KEY_TASK_REMINDERS, "[]"));
+            long now = System.currentTimeMillis();
+            int pending = 0;
+            long nextAt = 0L;
+            for (int index = 0; index < stored.length(); index++) {
+                JSONObject reminder = stored.optJSONObject(index);
+                if (reminder == null) continue;
+                long at = reminder.optLong("at", 0L);
+                if (at <= now + 1000) continue;
+                pending++;
+                if (nextAt == 0L || at < nextAt) nextAt = at;
+            }
+            NotificationManager notifications = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            AlarmManager alarms = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+            boolean exactAlarm = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || (alarms != null && alarms.canScheduleExactAlarms());
+            JSONObject highAlert = FlowdayHighPriorityAlarmService.getDiagnostics(context);
+            return new JSONObject()
+                .put("scheduledCount", pending)
+                .put("nextAt", nextAt)
+                .put("notificationPermissionGranted", notifications != null && canPostNotifications(context, notifications))
+                .put("exactAlarmAccess", exactAlarm)
+                .put("activeNotificationChannelCount", countExistingChannels(context))
+                .put("alertSoundValid", isValidWaveResource(context, "flowday_alert"))
+                .put("silenceSoundValid", isValidWaveResource(context, "flowday_silence"))
+                .put("highPriorityAlertActive", highAlert.optBoolean("active", false))
+                .put("activeHighPriorityEventId", highAlert.optString("eventId", ""))
+                .put("activeHighPriorityTaskId", highAlert.optString("taskId", ""))
+                .put("highPriorityAlertDeadline", highAlert.optLong("deadlineAt", 0L))
+                .put("lastStoppedHighPriorityEventId", highAlert.optString("lastStoppedEventId", ""));
+        }
+    }
+
+    static JSONObject ensureNotificationChannels(Context context) throws JSONException {
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        boolean alertSoundValid = isValidWaveResource(context, "flowday_alert");
+        boolean silenceSoundValid = isValidWaveResource(context, "flowday_silence");
+        int ensured = 0;
+        if (manager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            String[] ids = {
+                "flowday_reminders_sound_vibrate_v1",
+                "flowday_reminders_sound_still_v1",
+                "flowday_reminders_quiet_vibrate_v1",
+                "flowday_reminders_quiet_still_v1",
+                "flowday_high_sound_vibrate_v1",
+                "flowday_high_sound_still_v1",
+                "flowday_high_quiet_vibrate_v1",
+                "flowday_high_quiet_still_v1",
+            };
+            for (String id : ids) {
+                ensureChannel(context, manager, id);
+                if (manager.getNotificationChannel(id) != null) ensured++;
+            }
+        }
+        return new JSONObject()
+            .put("ensuredChannels", ensured)
+            .put("alertSoundValid", alertSoundValid)
+            .put("silenceSoundValid", silenceSoundValid)
+            .put("fallbackToSystemSound", !alertSoundValid);
+    }
+
+    static void ensureNotificationChannel(Context context, String channelId) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || channelId == null || channelId.trim().isEmpty()) return;
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager != null) ensureChannel(context, manager, channelId);
+    }
+
+    private static int countExistingChannels(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return 0;
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return 0;
+        String[] ids = {
+            "flowday_reminders_sound_vibrate_v1", "flowday_reminders_sound_still_v1",
+            "flowday_reminders_quiet_vibrate_v1", "flowday_reminders_quiet_still_v1",
+            "flowday_high_sound_vibrate_v1", "flowday_high_sound_still_v1",
+            "flowday_high_quiet_vibrate_v1", "flowday_high_quiet_still_v1",
+        };
+        int count = 0;
+        for (String id : ids) if (manager.getNotificationChannel(id) != null) count++;
+        return count;
+    }
+
     static void showTaskReminder(Context context, Intent intent) {
         int id = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1);
+        String reminderType = intent.getStringExtra(EXTRA_REMINDER_TYPE);
+        boolean wakeReminder = "wake".equals(reminderType);
         String taskId = intent.getStringExtra(EXTRA_TASK_ID);
-        if (id <= 0 || taskId == null || taskId.trim().isEmpty()) return;
+        if (id <= 0 || (!wakeReminder && (taskId == null || taskId.trim().isEmpty()))) return;
 
         String title = nonEmpty(intent.getStringExtra(EXTRA_TITLE), "FlowDay reminder");
         String body = nonEmpty(intent.getStringExtra(EXTRA_BODY), "Scheduled task reminder");
-        String channelId = nonEmpty(intent.getStringExtra(EXTRA_CHANNEL_ID), DEFAULT_CHANNEL_ID);
+        String channelId = nonEmpty(intent.getStringExtra(EXTRA_CHANNEL_ID), wakeReminder ? DEFAULT_HIGH_CHANNEL_ID : DEFAULT_CHANNEL_ID);
         long dueAt = intent.getLongExtra(EXTRA_DUE_AT, System.currentTimeMillis());
-        String eventId = nonEmpty(intent.getStringExtra(EXTRA_EVENT_ID), "task:" + id + ":" + taskId);
         String taskDate = nonEmpty(intent.getStringExtra(EXTRA_TASK_DATE), "");
         String scheduledTime = nonEmpty(intent.getStringExtra(EXTRA_SCHEDULED_TIME), "");
-        String priority = nonEmpty(intent.getStringExtra(EXTRA_PRIORITY), "medium");
+        String fallbackEventId = wakeReminder ? "wake:" + id + ":" + taskDate : "task:" + id + ":" + taskId;
+        String eventId = nonEmpty(intent.getStringExtra(EXTRA_EVENT_ID), fallbackEventId);
+        String priority = nonEmpty(intent.getStringExtra(EXTRA_PRIORITY), wakeReminder ? "high" : "medium").toLowerCase(Locale.US);
+        boolean highPriority = wakeReminder || "high".equals(priority);
         boolean testOnly = intent.getBooleanExtra(EXTRA_TEST_ONLY, false);
+
+        if (!wakeReminder && "low".equals(priority)) {
+            removeStoredReminder(context, id);
+            return;
+        }
 
         try {
             NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager == null || !canPostNotifications(context, manager)) {
-                removeStoredReminder(context, id);
-                return;
-            }
+            if (manager == null || !canPostNotifications(context, manager)) return;
             ensureChannel(context, manager, channelId);
 
-            Intent openIntent = new Intent(context, MainActivity.class);
-            openIntent.setData(Uri.parse("flowday://open-task/" + id));
-            openIntent.putExtra(EXTRA_TASK_ID, taskId);
-            openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            PendingIntent contentIntent = PendingIntent.getActivity(context, id, openIntent, pendingIntentFlags());
-
-            Intent confirmIntent = confirmationIntent(
-                context, id, taskId, taskDate, scheduledTime, title, body, priority,
-                channelId, dueAt, eventId, testOnly
-            );
-            PendingIntent confirmPendingIntent = PendingIntent.getBroadcast(context, id, confirmIntent, pendingIntentFlags());
-            Notification.Action confirmAction = new Notification.Action.Builder(
-                Icon.createWithResource(context, R.drawable.ic_stat_flowday),
-                "Confirm Task",
-                confirmPendingIntent
-            ).build();
-
-            Notification notification = new Notification.Builder(context, channelId)
-                .setSmallIcon(R.drawable.ic_stat_flowday)
-                .setColor(Color.BLACK)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(new Notification.BigTextStyle().bigText(body))
-                .setCategory(Notification.CATEGORY_REMINDER)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setPriority(Notification.PRIORITY_HIGH)
-                .setShowWhen(true)
-                .setWhen(dueAt)
-                .setAutoCancel(true)
-                .setContentIntent(contentIntent)
-                .addAction(confirmAction)
-                .build();
-            manager.notify(id, notification);
+            if (highPriority && FlowdayHighPriorityAlarmService.start(context, intent)) return;
+            if (highPriority) Log.w(TAG, "High-priority foreground alert could not start; posting a one-shot fallback notification.");
+            postReminderNotification(context, manager, id, taskId, taskDate, scheduledTime,
+                title, body, priority, channelId, dueAt, eventId, testOnly, wakeReminder, highPriority);
         } catch (SecurityException exception) {
             Log.w(TAG, "Notification permission changed before a task reminder could be shown", exception);
         } catch (Exception exception) {
@@ -236,6 +335,72 @@ final class FlowdayTaskReminderScheduler {
             // reminder after reboot. A later app sync will schedule any still-open task.
             removeStoredReminder(context, id);
         }
+    }
+
+    private static void postReminderNotification(
+        Context context, NotificationManager manager, int id, String taskId, String taskDate,
+        String scheduledTime, String title, String body, String priority, String channelId,
+        long dueAt, String eventId, boolean testOnly, boolean wakeReminder, boolean highPriority
+    ) {
+        Intent openIntent = new Intent(context, MainActivity.class);
+        openIntent.setData(Uri.parse((wakeReminder ? "flowday://open-wake/" : "flowday://open-task/") + id));
+        if (!wakeReminder) openIntent.putExtra(EXTRA_TASK_ID, taskId);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent contentIntent = PendingIntent.getActivity(context, id, openIntent, pendingIntentFlags());
+
+        Notification.Builder builder = new Notification.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_stat_flowday)
+            .setColor(Color.BLACK)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(new Notification.BigTextStyle().bigText(body))
+            .setCategory(wakeReminder || highPriority ? Notification.CATEGORY_ALARM : Notification.CATEGORY_REMINDER)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setPriority(highPriority ? Notification.PRIORITY_MAX : Notification.PRIORITY_DEFAULT)
+            .setShowWhen(true)
+            .setWhen(dueAt)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(!highPriority)
+            .setOngoing(highPriority)
+            .setContentIntent(contentIntent);
+
+        if (highPriority) builder.addAction(createStopHighAlertAction(context, id, eventId));
+        if (!wakeReminder) {
+            builder.addAction(createConfirmationAction(context, id, taskId, taskDate, scheduledTime,
+                title, body, priority, channelId, dueAt, eventId, testOnly));
+        }
+        manager.notify(id, builder.build());
+    }
+
+    static Notification.Action createConfirmationAction(
+        Context context, int id, String taskId, String taskDate, String scheduledTime,
+        String title, String body, String priority, String channelId, long dueAt,
+        String eventId, boolean testOnly
+    ) {
+        Intent confirmIntent = confirmationIntent(
+            context, id, taskId, taskDate, scheduledTime, title, body, priority,
+            channelId, dueAt, eventId, testOnly
+        );
+        PendingIntent confirmPendingIntent = PendingIntent.getBroadcast(context, id, confirmIntent, pendingIntentFlags());
+        return new Notification.Action.Builder(
+            Icon.createWithResource(context, R.drawable.ic_stat_flowday),
+            "Confirm Task",
+            confirmPendingIntent
+        ).build();
+    }
+
+    static Notification.Action createStopHighAlertAction(Context context, int id, String eventId) {
+        Intent stopIntent = new Intent(context, FlowdayTaskReminderReceiver.class);
+        stopIntent.setAction(FlowdayHighPriorityAlarmService.ACTION_STOP);
+        stopIntent.setData(Uri.parse("flowday://stop-high-alert/" + id));
+        stopIntent.putExtra(EXTRA_NOTIFICATION_ID, id);
+        stopIntent.putExtra(EXTRA_EVENT_ID, eventId);
+        PendingIntent stopPendingIntent = PendingIntent.getBroadcast(context, id, stopIntent, pendingIntentFlags());
+        return new Notification.Action.Builder(
+            Icon.createWithResource(context, R.drawable.ic_stat_flowday),
+            "Stop",
+            stopPendingIntent
+        ).build();
     }
 
     static boolean recordTaskCompletion(Context context, Intent intent) {
@@ -277,22 +442,39 @@ final class FlowdayTaskReminderScheduler {
         if (manager != null) manager.cancel(id);
     }
 
-    private static JSONObject normalizeReminder(JSONObject raw, int id, String taskId, long at, boolean testOnly) throws JSONException {
+    private static JSONObject normalizeReminder(
+        JSONObject raw, int id, String taskId, String type, long at, boolean testOnly
+    ) throws JSONException {
+        String reminderType = "wake".equals(type) ? "wake" : "task";
         String taskDate = raw.optString("taskDate", "");
         String scheduledTime = raw.optString("scheduledTime", "");
-        String eventId = testOnly
+        String reminderDate = raw.optString("reminderDate", "");
+        String reminderTime = raw.optString("reminderTime", "");
+        String fallbackEventId = testOnly
             ? "test:" + id + ":" + taskId
-            : "task:" + id + ":" + taskId + ":" + taskDate;
+            : "wake".equals(reminderType)
+                ? "wake:" + id + ":" + taskDate
+                : "task:" + id + ":" + taskId + ":" + taskDate;
+        String eventId = testOnly
+            ? fallbackEventId
+            : nonEmpty(raw.optString("eventId", ""), fallbackEventId);
+        String priority = "wake".equals(reminderType) || "high".equalsIgnoreCase(raw.optString("priority", ""))
+            ? "high"
+            : "low".equalsIgnoreCase(raw.optString("priority", "")) ? "low" : "medium";
         JSONObject reminder = new JSONObject();
         reminder.put("id", id);
-        reminder.put("taskId", taskId);
+        reminder.put("type", reminderType);
+        reminder.put("taskId", taskId == null ? "" : taskId);
         reminder.put("taskDate", taskDate);
         reminder.put("scheduledTime", scheduledTime);
+        reminder.put("reminderDate", reminderDate);
+        reminder.put("reminderTime", reminderTime);
         reminder.put("title", nonEmpty(raw.optString("title", ""), "FlowDay reminder"));
-        reminder.put("body", nonEmpty(raw.optString("body", ""), "Scheduled task reminder"));
-        reminder.put("priority", nonEmpty(raw.optString("priority", ""), "medium"));
-        reminder.put("channelId", nonEmpty(raw.optString("channelId", ""), DEFAULT_CHANNEL_ID));
+        reminder.put("body", nonEmpty(raw.optString("body", ""), "Scheduled reminder"));
+        reminder.put("priority", priority);
+        reminder.put("channelId", nonEmpty(raw.optString("channelId", ""), "high".equals(priority) ? DEFAULT_HIGH_CHANNEL_ID : DEFAULT_CHANNEL_ID));
         reminder.put("at", at);
+        reminder.put("dueAt", at);
         reminder.put("eventId", eventId);
         reminder.put("testOnly", testOnly);
         return reminder;
@@ -328,16 +510,19 @@ final class FlowdayTaskReminderScheduler {
         int id = reminder.optInt("id", -1);
         Intent intent = new Intent(context, FlowdayTaskReminderReceiver.class);
         intent.setAction(ACTION_SHOW_TASK_REMINDER);
-        intent.setData(Uri.parse("flowday://task-reminder/" + id));
+        intent.setData(Uri.parse("flowday://reminder/" + id));
         intent.putExtra(EXTRA_NOTIFICATION_ID, id);
+        intent.putExtra(EXTRA_REMINDER_TYPE, reminder.optString("type", "task"));
         intent.putExtra(EXTRA_TASK_ID, reminder.optString("taskId", ""));
         intent.putExtra(EXTRA_TASK_DATE, reminder.optString("taskDate", ""));
         intent.putExtra(EXTRA_SCHEDULED_TIME, reminder.optString("scheduledTime", ""));
+        intent.putExtra(EXTRA_REMINDER_DATE, reminder.optString("reminderDate", ""));
+        intent.putExtra(EXTRA_REMINDER_TIME, reminder.optString("reminderTime", ""));
         intent.putExtra(EXTRA_TITLE, reminder.optString("title", "FlowDay reminder"));
         intent.putExtra(EXTRA_BODY, reminder.optString("body", "Scheduled task reminder"));
         intent.putExtra(EXTRA_PRIORITY, reminder.optString("priority", "medium"));
         intent.putExtra(EXTRA_CHANNEL_ID, reminder.optString("channelId", DEFAULT_CHANNEL_ID));
-        intent.putExtra(EXTRA_DUE_AT, reminder.optLong("at", 0L));
+        intent.putExtra(EXTRA_DUE_AT, reminder.optLong("dueAt", reminder.optLong("at", 0L)));
         intent.putExtra(EXTRA_EVENT_ID, reminder.optString("eventId", ""));
         intent.putExtra(EXTRA_TEST_ONLY, reminder.optBoolean("testOnly", false));
         return intent;
@@ -365,6 +550,24 @@ final class FlowdayTaskReminderScheduler {
         return intent;
     }
 
+    private static long localTriggerAt(JSONObject reminder) {
+        String date = reminder.optString("reminderDate", "");
+        String time = reminder.optString("reminderTime", "");
+        if (!date.matches("\\d{4}-\\d{2}-\\d{2}")
+            || !time.matches("([01]\\d|2[0-3]):[0-5]\\d")) {
+            return reminder.optLong("at", 0L);
+        }
+        try {
+            SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+            format.setLenient(true);
+            Date parsed = format.parse(date + " " + time);
+            return parsed == null ? reminder.optLong("at", 0L) : parsed.getTime();
+        } catch (Exception exception) {
+            Log.w(TAG, "Could not resolve reminder using the current local time zone", exception);
+            return reminder.optLong("at", 0L);
+        }
+    }
+
     private static void cancelStoredReminders(Context context, JSONArray stored) {
         AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         if (alarmManager == null || stored == null) return;
@@ -373,15 +576,18 @@ final class FlowdayTaskReminderScheduler {
             if (reminder == null) continue;
             int id = reminder.optInt("id", -1);
             if (id <= 0) continue;
-            Intent intent = new Intent(context, FlowdayTaskReminderReceiver.class);
-            intent.setAction(ACTION_SHOW_TASK_REMINDER);
-            intent.setData(Uri.parse("flowday://task-reminder/" + id));
-            PendingIntent pendingIntent = PendingIntent.getBroadcast(
-                context, id, intent, PendingIntent.FLAG_NO_CREATE | immutableFlag()
-            );
-            if (pendingIntent != null) {
-                alarmManager.cancel(pendingIntent);
-                pendingIntent.cancel();
+            String[] dataUris = { "flowday://reminder/" + id, "flowday://task-reminder/" + id };
+            for (String dataUri : dataUris) {
+                Intent intent = new Intent(context, FlowdayTaskReminderReceiver.class);
+                intent.setAction(ACTION_SHOW_TASK_REMINDER);
+                intent.setData(Uri.parse(dataUri));
+                PendingIntent pendingIntent = PendingIntent.getBroadcast(
+                    context, id, intent, PendingIntent.FLAG_NO_CREATE | immutableFlag()
+                );
+                if (pendingIntent != null) {
+                    alarmManager.cancel(pendingIntent);
+                    pendingIntent.cancel();
+                }
             }
         }
     }
@@ -405,22 +611,83 @@ final class FlowdayTaskReminderScheduler {
     private static void ensureChannel(Context context, NotificationManager manager, String channelId) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || manager.getNotificationChannel(channelId) != null) return;
         NotificationChannel channel = new NotificationChannel(
-            channelId, "FlowDay task reminders", NotificationManager.IMPORTANCE_HIGH
+            channelId, channelName(channelId), NotificationManager.IMPORTANCE_HIGH
         );
-        channel.setDescription("Scheduled FlowDay task and routine reminders with a Confirm Task action.");
+        channel.setDescription("Scheduled FlowDay task, routine, and wake-up reminders.");
         channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         channel.enableVibration(channelId.contains("_vibrate_"));
+
+        AudioAttributes audioAttributes = new AudioAttributes.Builder()
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .build();
         if (channelId.contains("_sound_")) {
-            AudioAttributes audioAttributes = new AudioAttributes.Builder()
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                .build();
-            Uri sound = Uri.parse("android.resource://" + context.getPackageName() + "/raw/flowday_alert");
-            channel.setSound(sound, audioAttributes);
+            Uri sound = isValidWaveResource(context, "flowday_alert")
+                ? Uri.parse("android.resource://" + context.getPackageName() + "/raw/flowday_alert")
+                : RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            channel.setSound(sound, sound == null ? null : audioAttributes);
+        } else if (channelId.contains("_quiet_")) {
+            Uri silentSound = isValidWaveResource(context, "flowday_silence")
+                ? Uri.parse("android.resource://" + context.getPackageName() + "/raw/flowday_silence")
+                : null;
+            channel.setSound(silentSound, silentSound == null ? null : audioAttributes);
         } else {
             channel.setSound(null, null);
         }
         manager.createNotificationChannel(channel);
+    }
+
+    private static String channelName(String channelId) {
+        String variant = channelId.contains("sound_vibrate") ? "Sound and vibration"
+            : channelId.contains("sound_still") ? "Sound only"
+            : channelId.contains("quiet_vibrate") ? "Vibration only"
+            : "Quiet reminders";
+        return (channelId.startsWith("flowday_high_") ? "FlowDay · High priority · " : "FlowDay · ") + variant;
+    }
+
+    static boolean isValidWaveResource(Context context, String name) {
+        int resourceId = context.getResources().getIdentifier(name, "raw", context.getPackageName());
+        if (resourceId == 0) return false;
+        try (InputStream input = context.getResources().openRawResource(resourceId)) {
+            byte[] header = new byte[44];
+            int offset = 0;
+            while (offset < header.length) {
+                int read = input.read(header, offset, header.length - offset);
+                if (read < 0) return false;
+                offset += read;
+            }
+            int format = littleEndian16(header, 20);
+            int channels = littleEndian16(header, 22);
+            long sampleRate = littleEndian32(header, 24);
+            int bitsPerSample = littleEndian16(header, 34);
+            long dataSize = littleEndian32(header, 40);
+            return asciiAt(header, 0, "RIFF") && asciiAt(header, 8, "WAVE")
+                && asciiAt(header, 12, "fmt ") && asciiAt(header, 36, "data")
+                && format == 1 && channels > 0 && sampleRate > 0
+                && bitsPerSample > 0 && dataSize > 0;
+        } catch (Exception exception) {
+            Log.w(TAG, "FlowDay WAV resource is missing or unreadable: " + name, exception);
+            return false;
+        }
+    }
+
+    private static boolean asciiAt(byte[] bytes, int offset, String value) {
+        if (bytes == null || offset < 0 || offset + value.length() > bytes.length) return false;
+        for (int index = 0; index < value.length(); index++) {
+            if (bytes[offset + index] != (byte) value.charAt(index)) return false;
+        }
+        return true;
+    }
+
+    private static int littleEndian16(byte[] bytes, int offset) {
+        return (bytes[offset] & 0xff) | ((bytes[offset + 1] & 0xff) << 8);
+    }
+
+    private static long littleEndian32(byte[] bytes, int offset) {
+        return ((long) bytes[offset] & 0xffL)
+            | (((long) bytes[offset + 1] & 0xffL) << 8)
+            | (((long) bytes[offset + 2] & 0xffL) << 16)
+            | (((long) bytes[offset + 3] & 0xffL) << 24);
     }
 
     private static boolean canPostNotifications(Context context, NotificationManager manager) {

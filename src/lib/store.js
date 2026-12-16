@@ -8,7 +8,8 @@ import { deleteAlertAudio, loadPersistedState, persistState, readLegacyState, ST
 import { normalizeRestoredState, persistAndSyncState } from './deviceBackup.js';
 import { ensureFlowdayLocalFolder } from './localFolder.js';
 import { acknowledgeTaskConfirmations, listPendingTaskConfirmations } from './backgroundNotifications.js';
-import { applyTaskConfirmation, toggleTaskCompletion } from './taskCompletion.js';
+import { applyTaskConfirmation, expireUncompletedTasks, toggleTaskCompletion } from './taskCompletion.js';
+import { DEFAULT_ACCENT_THEME, normalizeAccentTheme } from './theme.js';
 
 const KEY = STATE_KEY;
 
@@ -18,8 +19,12 @@ const emptyState = () => ({
   routine: [],
   tasks: [],
   waterLog: {},
+  missedItems: [],
+  missedDismissed: false,
+  expiredHealthDates: [],
   streak: { count: 0, lastDate: null },
   settings: {
+    accentTheme: DEFAULT_ACCENT_THEME,
     demo: false, notifications: false, autoBackup: false, permissionsPromptDismissed: false,
     officeWakeUp: { enabled: false, time: '06:30', daysCustomized: false },
     workRhythm: { ...DEFAULT_WORK_RHYTHM, checklistItems: [...DEFAULT_WORK_RHYTHM.checklistItems], anchorRingtones: { ...DEFAULT_WORK_RHYTHM.anchorRingtones }, lateFinishAdjustments: {} },
@@ -28,10 +33,10 @@ const emptyState = () => ({
   },
 });
 
-function hasRoutineHealth(tasks, date) {
+function hasRoutineHealth(tasks, date, expiredHealthDates = []) {
   return (tasks || []).some((task) => task.date === date && (
     task.id?.startsWith(`h-${date}-`) || (task.generatedBy === 'auto-month' && task.kind === 'health' && task.generatedType === 'routine')
-  ));
+  )) || (Array.isArray(expiredHealthDates) && expiredHealthDates.includes(date));
 }
 
 function routineForDate(profile, metrics, date, routine, officeWakeUp, workRhythm) {
@@ -47,7 +52,11 @@ function normalizeStoredState(saved) {
     waterLog: saved?.waterLog || {},
     tasks: Array.isArray(saved?.tasks) ? saved.tasks.filter((task) => task && typeof task === 'object' && !Array.isArray(task)) : [],
     routine: Array.isArray(saved?.routine) ? saved.routine : [],
+    missedItems: Array.isArray(saved?.missedItems) ? saved.missedItems.filter((item) => item && typeof item === 'object' && isValidDateString(item.date)) : [],
+    missedDismissed: saved?.missedDismissed === true,
+    expiredHealthDates: Array.isArray(saved?.expiredHealthDates) ? [...new Set(saved.expiredHealthDates.filter(isValidDateString))] : [],
   };
+  state.settings.accentTheme = normalizeAccentTheme(state.settings.accentTheme);
   state.settings.officeWakeUp = normalizeOfficeWakeUp(state.settings.officeWakeUp, state.profile?.weekendDays);
   state.settings.workRhythm = normalizeWorkRhythm(state.settings.workRhythm);
   if (!['soft-glass-chime', 'obsidian-pulse', 'morning-bell', 'gentle-marimba', 'device-audio'].includes(state.settings.wakeRingtone)) state.settings.wakeRingtone = 'morning-bell';
@@ -59,10 +68,10 @@ function normalizeStoredState(saved) {
   state.settings.audioAlerts = state.settings.audioAlerts !== false;
   state.settings.vibration = state.settings.vibration !== false;
   const today = todayStr();
-  if (state.profile?.onboarded && state.routine.length && !hasRoutineHealth(state.tasks, today)) {
+  if (state.profile?.onboarded && state.routine.length && !hasRoutineHealth(state.tasks, today, state.expiredHealthDates)) {
     state.tasks = materializeHealth(state.tasks, today, routineForDate(state.profile, state.metrics, today, state.routine, state.settings.officeWakeUp, state.settings.workRhythm));
   }
-  return state;
+  return expireUncompletedTasks(state);
 }
 
 function load() {
@@ -130,7 +139,7 @@ function rebuildHealth(state, profile, metrics, routine, officeWakeUp = state.se
   }
 
   for (const month of generatedMonths) tasks = generateMonthSchedule(tasks, profile, metrics, routine, month, officeWakeUp, normalizedWorkRhythm);
-  return { ...state, profile, metrics, routine, tasks, settings };
+  return expireUncompletedTasks({ ...state, profile, metrics, routine, tasks, settings });
 }
 
 export function useAppState() {
@@ -193,7 +202,7 @@ export function useAppState() {
     const selected = isValidDateString(date) ? date : todayStr();
     setSelectedDateState(selected);
     setState((current) => {
-      if (!current.profile?.onboarded || !current.routine?.length || hasRoutineHealth(current.tasks, selected)) return current;
+      if (!current.profile?.onboarded || !current.routine?.length || hasRoutineHealth(current.tasks, selected, current.expiredHealthDates)) return current;
       return { ...current, tasks: materializeHealth(current.tasks, selected, routineForDate(current.profile, current.metrics, selected, current.routine, current.settings?.officeWakeUp, current.settings?.workRhythm)) };
     });
   }, []);
@@ -256,6 +265,22 @@ export function useAppState() {
     return () => { active = false; };
   }, [state, isHydrated]);
 
+  // Expire unfinished task blocks against their local end time. The resulting
+  // missed-item log is persisted with the rest of the device-local app state.
+  useEffect(() => {
+    if (!isHydrated) return undefined;
+    const prune = () => setState((current) => expireUncompletedTasks(current, new Date()));
+    prune();
+    const timer = window.setInterval(prune, 30_000);
+    window.addEventListener('focus', prune);
+    document.addEventListener('visibilitychange', prune);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', prune);
+      document.removeEventListener('visibilitychange', prune);
+    };
+  }, [isHydrated]);
+
   // Refresh tomorrow's recurring habits at local midnight, or when a suspended tab returns.
   useEffect(() => {
     if (!isHydrated || !state.profile?.onboarded || !state.routine?.length) return undefined;
@@ -268,7 +293,7 @@ export function useAppState() {
       }
       setState((s) => {
         if (!s.profile?.onboarded || !s.routine?.length) return s;
-        if (hasRoutineHealth(s.tasks, date)) return s;
+        if (hasRoutineHealth(s.tasks, date, s.expiredHealthDates)) return s;
         return { ...s, tasks: materializeHealth(s.tasks, date, routineForDate(s.profile, s.metrics, date, s.routine, s.settings?.officeWakeUp, s.settings?.workRhythm)) };
       });
     };
@@ -374,6 +399,7 @@ export function useAppState() {
           ...t,
           start: minToTime(newStart), end: minToTime(newEnd),
           date: dayShift ? addDays(t.date, dayShift) : t.date,
+          reminder: 'at',
         };
       }),
     }));
@@ -400,6 +426,9 @@ export function useAppState() {
 
   const updateSettings = useCallback((patch) => setState((s) => {
     const settings = { ...s.settings, ...patch };
+    if (Object.prototype.hasOwnProperty.call(patch || {}, 'accentTheme')) {
+      settings.accentTheme = normalizeAccentTheme(patch.accentTheme);
+    }
     const hasWakeUpdate = Object.prototype.hasOwnProperty.call(patch || {}, 'officeWakeUp');
     const hasWorkRhythmUpdate = Object.prototype.hasOwnProperty.call(patch || {}, 'workRhythm');
     if (hasWakeUpdate) settings.officeWakeUp = normalizeOfficeWakeUp(patch.officeWakeUp, s.profile?.weekendDays);
@@ -418,6 +447,16 @@ export function useAppState() {
     }
     return { ...s, settings };
   }), []);
+
+  const dismissMissed = () => setState((s) => {
+    if (!s.missedItems?.length || s.missedDismissed) return s;
+    return { ...s, missedDismissed: true };
+  });
+
+  const clearMissed = () => setState((s) => {
+    if (!s.missedItems?.length) return s;
+    return { ...s, missedItems: [], missedDismissed: false };
+  });
 
   const generateMonth = (month) => setState((s) => ({
     ...s, tasks: generateMonthSchedule(s.tasks, s.profile, s.metrics, s.routine, month, s.settings?.officeWakeUp, s.settings?.workRhythm),
@@ -481,6 +520,6 @@ export function useAppState() {
     state, selectedDate, setSelectedDate: selectDate, isHydrated, storageStatus,
     completeOnboarding, updateProfile, rebalance,
     addTask, updateTask, updatePriorities, deleteTask, toggleDone, snoozeTask, rollOver,
-    addWater, updateSettings, generateMonth, clearMonth, restoreState, syncNow, setDemo, resetAll,
+    addWater, updateSettings, dismissMissed, clearMissed, generateMonth, clearMonth, restoreState, syncNow, setDemo, resetAll,
   };
 }

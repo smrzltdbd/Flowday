@@ -1,6 +1,6 @@
 {
-  "appId": "com.smrzltdbd.flowday",
-  "appName": "Flowday",
+  "appId": "com.flowday.app",
+  "appName": "FlowDay",
   "webDir": "dist",
   "backgroundColor": "#050505",
   "ios": {

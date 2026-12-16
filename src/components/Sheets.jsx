@@ -88,7 +88,7 @@ export function CalendarSheet({ selectedDate, tasks, profile, metrics, routine, 
             const weekend = isWeekendDate(date, profile);
             return (
               <button key={date} className={`cal-day ${!isMonth ? 'other' : ''} ${date === today ? 'today' : ''} ${date === safeSelectedDate ? 'selected' : ''}`} onClick={() => { onSelect(date); onClose(); }}>
-                {d.getDate()}
+                <span className="cal-day-number">{d.getDate()}</span>
                 {has && <span className={`cdot ${weekend ? 'ring' : 'solid'}`} />}
               </button>
             );

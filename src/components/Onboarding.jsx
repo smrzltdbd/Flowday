@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import Icon from './icons.jsx';
+import BrandLogo from './BrandLogo.jsx';
 import BiometricPreview from './BiometricPreview.jsx';
 import OfficeWakeUpSetup from './OfficeWakeUpSetup.jsx';
 import NumericStepper from './NumericStepper.jsx';
@@ -37,8 +38,8 @@ export default function Onboarding({ onFinish, onDemo }) {
 
   return (
     <div className="onboard">
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
-        <span className="ai-badge"><Icon name="sparkles" size={13} /> FLOWDAY AI</span>
+      <div className="onboard-brand-row">
+        <BrandLogo className="onboarding-brand" />
       </div>
       <h1>{step === 0 ? 'Let’s build your day.' : step === 1 ? 'Your biometrics.' : 'How do you live?'}</h1>
       <p className="muted small" style={{ marginTop: 8 }}>

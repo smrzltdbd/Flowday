@@ -11,7 +11,7 @@ test('runtime detection remains safe when optional native and browser APIs are a
 
 test('permission checks degrade to local and in-app fallbacks without browser APIs', async () => {
   const statuses = await readPermissionStatuses({ phase: 'loading' });
-  for (const key of ['notifications', 'localData', 'localFolder', 'fileAccess', 'calendarAlarm', 'health']) {
+  for (const key of ['notifications', 'localData', 'localFolder', 'fileAccess', 'calendarAlarm', 'batteryOptimization', 'reminderQueue', 'health']) {
     assert.ok(statuses[key]);
     assert.ok(['granted', 'needs-permission', 'denied', 'fallback', 'checking'].includes(statuses[key].status));
   }

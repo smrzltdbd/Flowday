@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import Icon from './icons.jsx';
+import BrandLogo from './BrandLogo.jsx';
 import PriorityControl from './PriorityControl.jsx';
 import PermissionBanner from './PermissionBanner.jsx';
 import TaskCard from './TaskCard.jsx';
@@ -66,6 +67,28 @@ function FocusCard({ task, label, onToggle, onSnooze, onEdit, onPriorityChange }
   );
 }
 
+function MissedBar({ items, onDismiss, onClear }) {
+  const latest = items.slice(-3).reverse();
+  return (
+    <section className="missed-banner glass" role="status" aria-live="polite" aria-label="Missed scheduled items">
+      <span className="missed-banner-icon"><Icon name="clock" size={17} /></span>
+      <div className="missed-banner-copy">
+        <b>{items.length} missed {items.length === 1 ? 'item' : 'items'}</b>
+        <div className="missed-banner-list">
+          {latest.map((item) => <span key={`${item.taskId || item.id}:${item.date}`}>
+            {item.title || 'Untitled item'} <small>{fmtDateLong(item.date)} · {fmtTime(item.start)}</small>
+          </span>)}
+          {items.length > latest.length && <small>and {items.length - latest.length} more</small>}
+        </div>
+      </div>
+      <div className="missed-banner-actions">
+        <button type="button" onClick={onDismiss} aria-label="Dismiss missed items banner">Dismiss</button>
+        <button type="button" className="clear" onClick={onClear} aria-label="Clear missed items">Clear</button>
+      </div>
+    </section>
+  );
+}
+
 function QuickEntry({ onCreate, showToast }) {
   const [text, setText] = useState('');
   const [listening, setListening] = useState(false);
@@ -102,7 +125,7 @@ function QuickEntry({ onCreate, showToast }) {
   );
 }
 
-export default function Today({ state, selectedDate, setSelectedDate, onOpenCalendar, onAdd, onEdit, onToggle, onSnooze, onPriorityChange, onEvening, onRebalance, showToast, currentTime, showPermissionsBanner, onOpenPermissions, onDismissPermissions }) {
+export default function Today({ state, selectedDate, setSelectedDate, onOpenCalendar, onAdd, onEdit, onToggle, onSnooze, onPriorityChange, onEvening, onRebalance, showToast, currentTime, showPermissionsBanner, onOpenPermissions, onDismissPermissions, onDismissMissed, onClearMissed }) {
   const isToday = selectedDate === todayStr();
   const selectedTasks = useMemo(() => state.tasks.filter((t) => t.date === selectedDate).sort(compareTaskStart), [state.tasks, selectedDate]);
   const nowMin = currentTime.getHours() * 60 + currentTime.getMinutes();
@@ -125,7 +148,7 @@ export default function Today({ state, selectedDate, setSelectedDate, onOpenCale
       <div className="topbar">
         <div className="topbar-row">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 4 }}><span className="ai-badge"><Icon name="sparkles" size={12} /> FLOWDAY</span></div>
+            <BrandLogo className="today-brand" />
             <h1 style={{ fontSize: 25 }}>{isToday ? greeting() : 'Your plan'}</h1>
             <div className="selected-date-line" style={{ marginTop: 3 }}>
               <p className="small muted">{fmtDateLong(selectedDate)}</p>
@@ -141,6 +164,7 @@ export default function Today({ state, selectedDate, setSelectedDate, onOpenCale
       </div>
 
       {showPermissionsBanner && <PermissionBanner onOpen={onOpenPermissions} onDismiss={onDismissPermissions} />}
+      {state.missedItems?.length > 0 && !state.missedDismissed && <MissedBar items={state.missedItems} onDismiss={onDismissMissed} onClear={onClearMissed} />}
       <CompletionRing tasks={selectedTasks} />
       <QuickEntry onCreate={onCreateQuick} showToast={showToast} />
 

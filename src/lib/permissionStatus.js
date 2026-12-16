@@ -4,7 +4,8 @@ import {
 } from './deviceBackup.js';
 import { ensureFlowdayLocalFolder } from './localFolder.js';
 import { inspectHealthConnection } from './healthConnect.js';
-import { readExactAlarmPermission, readSystemNotificationPermission } from './notifications.js';
+import { readExactAlarmPermission, readReminderQueueStatus, readSystemNotificationPermission } from './notifications.js';
+import { readAndroidSystemStatus, readBatteryOptimizationStatus } from './nativeSettings.js';
 
 export function detectFlowdayRuntime() {
   let platform = 'web';
@@ -154,17 +155,25 @@ async function readCalendarAlarmStatus(runtime, notificationStatus) {
   };
 }
 
-export async function readPermissionStatuses(storageStatus) {
+export async function readPermissionStatuses(storageStatus, appState = null) {
   const runtime = detectFlowdayRuntime();
   const notifications = await readNotificationStatus(runtime);
   const localData = readLocalDataStatus(storageStatus);
-  const [localFolder, fileAccess, calendarAlarm, health] = await Promise.all([
+  const androidSystem = runtime.isNative && runtime.platform === 'android'
+    ? await readAndroidSystemStatus()
+    : { available: false };
+  const [localFolder, fileAccess, calendarAlarm, health, batteryOptimization, reminderQueue] = await Promise.all([
     readLocalFolderStatus(runtime),
     readFileAccessStatus(runtime),
     readCalendarAlarmStatus(runtime, notifications),
     inspectHealthConnection(),
+    readBatteryOptimizationStatus(androidSystem),
+    readReminderQueueStatus(appState),
   ]);
-  return { runtime, notifications, localData, localFolder, fileAccess, calendarAlarm, health };
+  return {
+    runtime, notifications, localData, localFolder, fileAccess, calendarAlarm,
+    batteryOptimization, reminderQueue, androidSystem, health,
+  };
 }
 
 export async function requestFileAccessPermission(runtime = detectFlowdayRuntime()) {

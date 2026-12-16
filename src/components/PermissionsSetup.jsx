@@ -17,8 +17,8 @@ const STATUS_LABEL = {
   checking: 'Checking…',
 };
 
-function StatusBadge({ status, runtime }) {
-  const label = status === 'fallback' && runtime?.isNative ? 'Local-Only Fallback' : STATUS_LABEL[status] || 'Checking…';
+function StatusBadge({ status, runtime, labelOverride }) {
+  const label = labelOverride || (status === 'fallback' && runtime?.isNative ? 'Local-Only Fallback' : STATUS_LABEL[status] || 'Checking…');
   return <span className={`permission-status permission-status-${status || 'checking'}`} role="status">{label}</span>;
 }
 
@@ -31,6 +31,8 @@ function fallbackStatuses() {
     localFolder: { status: 'fallback', detail: 'The native folder could not be checked; local app storage remains available.' },
     fileAccess: { status: 'fallback', detail: 'File access could not be checked. Local saving and manual export/import remain available.' },
     calendarAlarm: { status: 'fallback', detail: 'System Calendar/Alarm access could not be checked. FlowDay in-app reminders remain available.' },
+    batteryOptimization: { status: 'fallback', detail: 'Android battery-optimization status could not be checked.' },
+    reminderQueue: { status: 'fallback', scheduledCount: 0, detail: 'The scheduled reminder queue could not be inspected.' },
     health: { status: 'fallback', detail: 'Health connection status could not be checked. Manual health data and routines remain available.' },
   };
 }
@@ -56,6 +58,19 @@ function formatSyncTime(value) {
   catch { return ''; }
 }
 
+function describeReminderQueue(queue, settings, notificationStatus) {
+  if (queue?.detail) return queue.detail;
+  if (!settings?.notifications) return 'FlowDay system reminders are turned off; in-app reminders and local saving remain available.';
+  if (notificationStatus?.status !== 'granted') return 'Allow system notifications first. Then use Test Alert Now (5s) below to verify delivery.';
+  const count = Number(queue?.scheduledCount) || 0;
+  if (!count) return 'No future system reminders are currently queued. Check that task alerts or office wake-up are enabled and upcoming, then use Test Alert Now (5s) below.';
+  const next = formatSyncTime(queue?.nextAt);
+  const soundNote = queue?.alertSoundValid === false
+    ? ' The FlowDay alert WAV was unavailable; Android will use its system notification sound fallback.'
+    : '';
+  return `${count} future reminder${count === 1 ? '' : 's'} queued on this device${next ? ` · next ${next}` : ''}. Use Test Alert Now (5s) below to verify sound and vibration.${soundNote}`;
+}
+
 export default function PermissionsSetup({
   state, storageStatus, onNotifications, onUpdateSettings, onSyncNow, showToast,
 }) {
@@ -65,7 +80,7 @@ export default function PermissionsSetup({
 
   const refresh = useCallback(async () => {
     try {
-      const next = await readPermissionStatuses(storageStatus);
+      const next = await readPermissionStatuses(storageStatus, state);
       setStatuses(next);
       return next;
     } catch {
@@ -73,13 +88,13 @@ export default function PermissionsSetup({
       setStatuses(fallback);
       return fallback;
     }
-  }, [storageStatus]);
+  }, [storageStatus, state]);
 
   useEffect(() => {
     let active = true;
     const update = async () => {
       try {
-        const next = await readPermissionStatuses(storageStatus);
+        const next = await readPermissionStatuses(storageStatus, state);
         if (active) setStatuses(next);
       } catch {
         if (active) setStatuses(fallbackStatuses());
@@ -96,7 +111,7 @@ export default function PermissionsSetup({
       if (typeof window !== 'undefined') window.removeEventListener('focus', resume);
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', resume);
     };
-  }, [storageStatus]);
+  }, [storageStatus, state]);
 
   const finishSetup = () => onUpdateSettings?.({ permissionsPromptDismissed: true });
   const persistHealthSummary = (summary) => {
@@ -199,6 +214,19 @@ export default function PermissionsSetup({
     } finally { setBusy(''); }
   };
 
+  const handleBatteryOptimization = async () => {
+    setBusy('battery');
+    try {
+      const opened = await openAndroidAppSettings('battery');
+      if (opened.status !== 'opened') {
+        showToast?.('Open Android Settings → Battery → Battery optimization, find FlowDay, and choose Unrestricted/Don’t optimize if you want fewer background delays.');
+      }
+      await refresh();
+    } catch {
+      showToast?.('Battery optimization is optional. Review Android Settings → Apps → FlowDay → Battery; exact alarms remain a separate setting.');
+    } finally { setBusy(''); }
+  };
+
   const handleHealthConnect = async () => {
     const health = statuses?.health || { status: 'checking' };
     setBusy('health');
@@ -285,6 +313,8 @@ export default function PermissionsSetup({
   const localFolder = statuses?.localFolder || { status: 'checking', detail: 'Checking the private Flowday folder…' };
   const fileAccess = statuses?.fileAccess || { status: 'checking', detail: 'Checking optional backup access…' };
   const calendarAlarm = statuses?.calendarAlarm || { status: 'checking', detail: 'Checking system reminder support…' };
+  const batteryOptimization = statuses?.batteryOptimization || { status: 'checking', detail: 'Checking Android battery settings…' };
+  const reminderQueue = statuses?.reminderQueue || { status: 'checking', scheduledCount: 0, detail: 'Checking the scheduled reminder queue…' };
   const health = statuses?.health || { status: 'checking', detail: 'Checking Health Connect…' };
   const healthSync = state.settings?.healthSync;
   const setupDescription = runtime.isNative && runtime.platform === 'android'
@@ -340,6 +370,31 @@ export default function PermissionsSetup({
             {busy === 'alarms' ? 'Opening…' : calendarAlarm.status === 'granted' ? 'Ready' : calendarAlarm.status === 'denied' ? 'Open Settings' : calendarAlarm.status === 'fallback' ? 'In-app alerts' : runtime.platform === 'android' ? 'Allow timing' : 'Allow'}
           </button>
         </article>
+
+        <article className="permission-row">
+          <span className="permission-row-icon"><Icon name="bell" size={17} /></span>
+          <div className="permission-row-copy">
+            <div className="permission-row-title">
+              <b>Notification diagnostics</b>
+              <span className={`permission-status permission-status-${reminderQueue.status === 'scheduled' && reminderQueue.scheduledCount > 0 ? 'granted' : reminderQueue.status === 'scheduled' ? 'fallback' : reminderQueue.status || 'checking'}`} role="status">
+                {runtime.isNative ? `${Number(reminderQueue.scheduledCount) || 0} queued` : 'In-app only'}
+              </span>
+            </div>
+            <p>{describeReminderQueue(reminderQueue, state.settings, notification)}</p>
+          </div>
+          <button type="button" className="permission-row-action" disabled={!!busy} onClick={refresh}>Check now</button>
+        </article>
+
+        {runtime.isNative && runtime.platform === 'android' && <article className="permission-row">
+          <span className="permission-row-icon"><Icon name="zap" size={17} /></span>
+          <div className="permission-row-copy">
+            <div className="permission-row-title"><b>Battery & background limits</b><StatusBadge status={batteryOptimization.status} runtime={runtime} labelOverride={batteryOptimization.status === 'granted' ? 'Not restricted' : batteryOptimization.status === 'needs-permission' ? 'Optional setting' : batteryOptimization.status === 'fallback' ? 'Status unavailable' : undefined} /></div>
+            <p>{batteryOptimization.detail}</p>
+          </div>
+          <button type="button" className="permission-row-action" disabled={!!busy || batteryOptimization.status === 'granted'} onClick={handleBatteryOptimization}>
+            {busy === 'battery' ? 'Opening…' : batteryOptimization.status === 'granted' ? 'Ready' : 'Battery settings'}
+          </button>
+        </article>}
 
         <article className="permission-row">
           <span className="permission-row-icon"><Icon name="check" size={17} /></span>

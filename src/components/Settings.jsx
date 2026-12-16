@@ -16,6 +16,7 @@ import {
 import { FLOWDAY_LOCAL_FOLDER, ensureFlowdayLocalFolder } from '../lib/localFolder.js';
 import { openAndroidAppSettings } from '../lib/nativeSettings.js';
 import { scheduleTestAlert, scheduleTestConfirmAlert } from '../lib/notifications.js';
+import { ACCENT_THEMES, DEFAULT_ACCENT_THEME } from '../lib/theme.js';
 
 function SwitchRow({ icon, title, detail, value, onChange, disabled = false }) {
   return <div className={`setting-row ${disabled ? 'setting-disabled' : ''}`}>
@@ -257,11 +258,41 @@ export default function Settings({
       : storageStatus?.phase === 'synced'
         ? 'Saved locally · backup synced'
         : 'Saved locally on this device';
+  const activeTheme = ACCENT_THEMES.find((theme) => theme.id === (state.settings?.accentTheme || DEFAULT_ACCENT_THEME)) || ACCENT_THEMES[0];
 
   return (
     <div className="screen" key="settings">
       <div className="topbar">
         <div><span className="ai-badge"><Icon name="gear" size={12} /> PREFERENCES</span><h1 style={{ marginTop: 8 }}>Make it yours.</h1><p className="small muted" style={{ marginTop: 4 }}>A little setup for a lighter day.</p></div>
+      </div>
+
+      <div className="settings-group theme-settings">
+        <div className="theme-heading">
+          <div><span className="tiny muted group-label">COLOR THEME</span><p className="small muted">Set the accent colors across your glass interface.</p></div>
+          <span className="theme-current" style={{ '--theme-swatch': activeTheme.swatch }}>
+            {activeTheme.label}{activeTheme.id === 'white' ? ' · Default' : ''}
+          </span>
+        </div>
+        <div className="theme-grid" role="radiogroup" aria-label="Color theme">
+          {ACCENT_THEMES.map((theme) => {
+            const selected = activeTheme.id === theme.id;
+            return (
+              <button
+                key={theme.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-label={`${theme.label} theme${theme.id === 'white' ? ' (default)' : ''}`}
+                className={`theme-option ${selected ? 'selected' : ''}`}
+                onClick={() => onUpdateSettings({ accentTheme: theme.id })}
+              >
+                <span className="theme-swatch" style={{ '--theme-swatch': theme.swatch }} aria-hidden="true" />
+                <span>{theme.label}</span>
+                {selected && <Icon name="check" size={14} />}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <PermissionsSetup

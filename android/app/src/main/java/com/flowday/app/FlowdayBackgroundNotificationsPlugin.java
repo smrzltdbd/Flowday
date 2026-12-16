@@ -13,7 +13,7 @@ import org.json.JSONException;
 import java.util.HashSet;
 import java.util.Set;
 
-/** Capacitor bridge for scheduling native background-action task reminders. */
+/** Capacitor bridge for app-owned Android alarm, reminder, and action diagnostics. */
 @CapacitorPlugin(name = "FlowdayBackgroundNotifications")
 public class FlowdayBackgroundNotificationsPlugin extends Plugin {
     @PluginMethod
@@ -25,7 +25,25 @@ public class FlowdayBackgroundNotificationsPlugin extends Plugin {
                 .put("scheduled", scheduled)
                 .put("status", "scheduled"));
         } catch (Exception exception) {
-            call.reject("Could not sync Android task reminders.", exception);
+            call.reject("Could not sync Android reminders.", exception);
+        }
+    }
+
+    @PluginMethod
+    public void ensureNotificationChannels(PluginCall call) {
+        try {
+            call.resolve(new JSObject(FlowdayTaskReminderScheduler.ensureNotificationChannels(getContext()).toString()));
+        } catch (Exception exception) {
+            call.reject("Could not prepare FlowDay notification channels.", exception);
+        }
+    }
+
+    @PluginMethod
+    public void getReminderDiagnostics(PluginCall call) {
+        try {
+            call.resolve(new JSObject(FlowdayTaskReminderScheduler.getReminderDiagnostics(getContext()).toString()));
+        } catch (Exception exception) {
+            call.reject("Could not inspect the FlowDay reminder queue.", exception);
         }
     }
 
@@ -56,6 +74,35 @@ public class FlowdayBackgroundNotificationsPlugin extends Plugin {
         } catch (Exception exception) {
             call.reject("Could not acknowledge saved task confirmations.", exception);
         }
+    }
+
+    @PluginMethod
+    public void startHighPriorityAlert(PluginCall call) {
+        int id = call.getInt("id", -1);
+        String eventId = call.getString("eventId", "");
+        String type = call.getString("type", "task");
+        String taskId = call.getString("taskId", "");
+        String taskDate = call.getString("taskDate", "");
+        String scheduledTime = call.getString("scheduledTime", "");
+        String title = call.getString("title", "FlowDay high-priority reminder");
+        String body = call.getString("body", "High-priority reminder");
+        String channelId = call.getString("channelId", "flowday_high_sound_vibrate_v1");
+        long dueAt = call.getLong("dueAt", System.currentTimeMillis());
+        boolean testOnly = call.getBoolean("testOnly", false);
+        boolean started = FlowdayHighPriorityAlarmService.start(
+            getContext(), id, eventId, type, taskId, taskDate, scheduledTime,
+            title, body, channelId, dueAt, testOnly
+        );
+        call.resolve(new JSObject()
+            .put("started", started)
+            .put("status", started ? "scheduled" : "fallback"));
+    }
+
+    @PluginMethod
+    public void stopHighPriorityAlert(PluginCall call) {
+        String eventId = call.getString("eventId", "");
+        boolean stopped = FlowdayHighPriorityAlarmService.stop(getContext(), eventId);
+        call.resolve(new JSObject().put("stopped", stopped));
     }
 
     @PluginMethod

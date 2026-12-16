@@ -41,6 +41,9 @@ export function createBackupBundle(state) {
       tasks: Array.isArray(state.tasks) ? state.tasks : [],
       waterLog: state.waterLog || {},
       streak: state.streak || { count: 0, lastDate: null },
+      missedItems: Array.isArray(state.missedItems) ? state.missedItems : [],
+      missedDismissed: state.missedDismissed === true,
+      expiredHealthDates: Array.isArray(state.expiredHealthDates) ? state.expiredHealthDates : [],
       settings: state.settings || {},
     },
   };
@@ -78,6 +81,9 @@ export function createSplitDocuments(state) {
       routinesByDate,
       completionHistory: Object.fromEntries(Object.entries(routinesByDate).map(([date, items]) => [date, items.filter((item) => item.done).map((item) => item.id)])),
       streak: state.streak || { count: 0, lastDate: null },
+      missedItems: Array.isArray(state.missedItems) ? state.missedItems : [],
+      missedDismissed: state.missedDismissed === true,
+      expiredHealthDates: Array.isArray(state.expiredHealthDates) ? state.expiredHealthDates : [],
       settings: state.settings || {},
     },
   };
@@ -254,6 +260,9 @@ export async function readNativeBackup() {
         tasks: Object.values(schedule.routinesByDate || {}).flat(),
         waterLog: health.hydrationByDate || {},
         streak: schedule.streak || { count: 0, lastDate: null },
+        missedItems: Array.isArray(schedule.missedItems) ? schedule.missedItems : [],
+        missedDismissed: schedule.missedDismissed === true,
+        expiredHealthDates: Array.isArray(schedule.expiredHealthDates) ? schedule.expiredHealthDates : [],
         settings: schedule.settings || {},
       },
     };
@@ -304,6 +313,9 @@ export function normalizeRestoredState(input) {
     tasks: validTasks,
     waterLog: root.waterLog || root.hydrationByDate || {},
     streak: root.streak || { count: 0, lastDate: null },
+    missedItems: Array.isArray(root.missedItems) ? root.missedItems : [],
+    missedDismissed: root.missedDismissed === true,
+    expiredHealthDates: Array.isArray(root.expiredHealthDates) ? root.expiredHealthDates : [],
     settings: { notifications: false, ...(root.settings || {}), demo: false, autoBackup: false },
   };
 }

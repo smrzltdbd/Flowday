@@ -1,7 +1,10 @@
 import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
-import { addDays, fmtTime, isValidDateString, normalizePriority, officeWakeUpApplies, todayStr } from './engine.js';
-import { scheduleAndroidConfirmTest, syncAndroidTaskReminders } from './backgroundNotifications.js';
+import { addDays, fmtTime, isValidDateString, normalizePriority, officeWakeUpApplies, toDateStr } from './engine.js';
+import {
+  ensureAndroidNotificationChannels, getAndroidReminderDiagnostics,
+  scheduleAndroidConfirmTest, syncAndroidTaskReminders,
+} from './backgroundNotifications.js';
 
 export const REMINDER_CHANNEL_PREFIX = 'flowday_reminders';
 const TEST_NOTIFICATION_ID = 2_147_000_001;
@@ -41,10 +44,11 @@ export async function readSystemNotificationPermission() {
   }
 }
 
-export function notificationChannelId(settings = {}) {
+export function notificationChannelId(settings = {}, priority = 'medium') {
   const sound = settings.audioAlerts !== false;
   const vibration = settings.vibration !== false;
-  return `${REMINDER_CHANNEL_PREFIX}_${sound ? 'sound' : 'quiet'}_${vibration ? 'vibrate' : 'still'}_v1`;
+  const prefix = normalizePriority(priority) === 'high' ? 'flowday_high' : REMINDER_CHANNEL_PREFIX;
+  return `${prefix}_${sound ? 'sound' : 'quiet'}_${vibration ? 'vibrate' : 'still'}_v1`;
 }
 
 const channelVariants = [
@@ -53,13 +57,26 @@ const channelVariants = [
   { sound: false, vibration: true, suffix: 'quiet_vibrate', name: 'Vibration only' },
   { sound: false, vibration: false, suffix: 'quiet_still', name: 'Quiet reminders' },
 ];
+const allChannelVariants = [
+  ...channelVariants.map((variant) => ({ ...variant, prefix: REMINDER_CHANNEL_PREFIX })),
+  ...channelVariants.map((variant) => ({ ...variant, prefix: 'flowday_high', name: `High priority · ${variant.name.toLowerCase()}` })),
+];
 
 export async function ensureNotificationChannels() {
-  if (!isAndroidNotificationRuntime() || !safePluginMethod('createChannel')) return false;
-  const results = await Promise.all(channelVariants.map(async (variant) => {
+  if (!isAndroidNotificationRuntime()) return false;
+
+  // The app-owned Android bridge validates the packaged WAV before creating a
+  // channel and chooses a safe system-sound/silent fallback if an asset is bad.
+  const nativeChannels = await ensureAndroidNotificationChannels();
+  if (nativeChannels.available && !nativeChannels.error) return true;
+
+  // Older installed wrappers may not yet expose the validator. Keep the
+  // Capacitor channel setup as a compatibility fallback.
+  if (!safePluginMethod('createChannel')) return false;
+  const results = await Promise.all(allChannelVariants.map(async (variant) => {
     try {
       await LocalNotifications.createChannel({
-        id: `${REMINDER_CHANNEL_PREFIX}_${variant.suffix}_v1`,
+        id: `${variant.prefix}_${variant.suffix}_v1`,
         name: `FlowDay · ${variant.name}`,
         description: `Scheduled FlowDay routine and health reminders (${variant.name.toLowerCase()}).`,
         importance: 4,
@@ -124,7 +141,7 @@ export async function requestExactAlarmPermission() {
   }
 }
 
-function notificationId(key) {
+export function notificationId(key) {
   let hash = 2166136261;
   for (const character of String(key || 'flowday-alert')) {
     hash ^= character.charCodeAt(0);
@@ -138,21 +155,29 @@ function priorityLabel(priority) {
   return `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
 }
 
-function parseReminderOffset(reminder) {
+export function parseReminderOffset(reminder) {
   if (reminder === 'at' || reminder === 0 || reminder === '0') return 0;
-  if (reminder === 'none' || reminder == null) return null;
-  const value = Number.parseInt(reminder, 10);
-  return Number.isFinite(value) && value >= 0 && value <= 24 * 60 ? value : null;
+  if (reminder === 'none' || reminder == null || reminder === '') return null;
+  if (typeof reminder === 'number') {
+    return Number.isInteger(reminder) && reminder >= 0 && reminder <= 24 * 60 ? reminder : null;
+  }
+  if (typeof reminder !== 'string' || !/^\d{1,4}$/.test(reminder)) return null;
+  const value = Number(reminder);
+  return Number.isInteger(value) && value >= 0 && value <= 24 * 60 ? value : null;
 }
 
-function dueDateForTask(task) {
+export function getTaskReminderTriggerTime(task) {
   if (!isValidDateString(task?.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(task?.start || ''))) return null;
-  const due = new Date(`${task.date}T${task.start}:00`);
-  if (!Number.isFinite(due.getTime())) return null;
   const offset = parseReminderOffset(task.reminder);
   if (offset == null) return null;
+  const due = new Date(`${task.date}T${task.start}:00`);
+  if (!Number.isFinite(due.getTime())) return null;
   due.setMinutes(due.getMinutes() - offset);
-  return due;
+  return Number.isFinite(due.getTime()) ? due : null;
+}
+
+function localTimeString(date) {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
 export function buildReminderNotifications(state, {
@@ -162,52 +187,123 @@ export function buildReminderNotifications(state, {
 } = {}) {
   const settings = state?.settings || {};
   if (!settings.notifications || !state?.profile?.onboarded) return [];
-  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  const nowDate = now instanceof Date ? new Date(now.getTime()) : new Date(now);
+  const nowMs = nowDate.getTime();
   if (!Number.isFinite(nowMs)) return [];
-  const horizon = nowMs + Math.max(1, horizonDays) * 24 * 60 * 60 * 1000;
+
+  const horizonDayCount = Number.isFinite(Number(horizonDays))
+    ? Math.max(1, Math.floor(Number(horizonDays)))
+    : REMINDER_HORIZON_DAYS;
+  const limitCount = Number.isFinite(Number(limit)) ? Math.max(1, Math.floor(Number(limit))) : MAX_IOS_REMINDERS;
+  // Use local calendar arithmetic rather than 24-hour milliseconds so a DST
+  // boundary does not trim or extend the intended wall-clock horizon.
+  const horizon = new Date(nowMs);
+  horizon.setDate(horizon.getDate() + horizonDayCount);
+  const horizonMs = horizon.getTime();
   const byKey = new Map();
 
   for (const task of settings.taskAlerts === false ? [] : (Array.isArray(state.tasks) ? state.tasks : [])) {
-    if (!task || task.done) continue;
-    const due = dueDateForTask(task);
-    if (!due || due.getTime() <= nowMs + 1000 || due.getTime() > horizon) continue;
-    const key = `task:${task.id}:${task.date}:${task.start}:${task.reminder}`;
-    const category = task.category || (task.kind === 'health' ? 'Health routine' : 'Routine reminder');
+    if (!task || task.done || task.id == null || String(task.id).trim() === '') continue;
     const priority = normalizePriority(task.priority);
+    if (priority === 'low') continue;
+    const offset = parseReminderOffset(task.reminder);
+    const due = getTaskReminderTriggerTime(task);
+    if (!due || due.getTime() <= nowMs + 1000 || due.getTime() > horizonMs) continue;
+    const key = `task:${task.id}:${task.date}:${task.start}:${offset}`;
+    const category = task.category || (task.kind === 'health' ? 'Health routine' : 'Routine reminder');
     const notification = {
       id: notificationId(key),
       title: task.title || 'FlowDay reminder',
       body: `${category} · ${fmtTime(task.start)} · Priority ${priorityLabel(priority)}`,
       schedule: { at: due, allowWhileIdle: true },
-      extra: { flowdayManaged: 'reminder', flowDayEventKey: key, taskId: String(task.id ?? ''), taskDate: task.date, scheduledTime: task.start, priority },
+      extra: {
+        flowdayManaged: 'reminder', flowDayEventKey: key, taskId: String(task.id),
+        taskDate: task.date, scheduledTime: task.start, reminderDate: toDateStr(due),
+        reminderTime: localTimeString(due), priority,
+      },
     };
-    if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(settings);
+    if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(settings, priority);
     byKey.set(key, notification);
   }
 
   const wake = settings.officeWakeUp;
   if (wake?.enabled) {
-    const today = todayStr();
-    for (let dayOffset = 0; dayOffset <= Math.max(1, horizonDays); dayOffset += 1) {
-      const date = addDays(today, dayOffset);
+    const startDate = toDateStr(nowDate);
+    for (let dayOffset = 0; dayOffset <= horizonDayCount; dayOffset += 1) {
+      const date = addDays(startDate, dayOffset);
       if (!officeWakeUpApplies(wake, date, state.profile?.weekendDays)) continue;
       const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(wake.time || '')) ? wake.time : '06:30';
       const due = new Date(`${date}T${time}:00`);
-      if (!Number.isFinite(due.getTime()) || due.getTime() <= nowMs + 1000 || due.getTime() > horizon) continue;
+      if (!Number.isFinite(due.getTime()) || due.getTime() <= nowMs + 1000 || due.getTime() > horizonMs) continue;
       const key = `wake:${date}`;
       const notification = {
         id: notificationId(key),
         title: 'Daily Office Wake-Up',
         body: `Time to start your day · ${fmtTime(time)}`,
         schedule: { at: due, allowWhileIdle: true },
-        extra: { flowdayManaged: 'reminder', flowDayEventKey: key, scheduledTime: time, reminderType: 'wake' },
+        extra: {
+          flowdayManaged: 'reminder', flowDayEventKey: key, taskDate: date,
+          scheduledTime: time, reminderDate: date, reminderTime: time, reminderType: 'wake', priority: 'high',
+        },
       };
-      if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(settings);
+      if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(settings, 'high');
       byKey.set(key, notification);
     }
   }
 
-  return [...byKey.values()].sort((a, b) => a.schedule.at.getTime() - b.schedule.at.getTime()).slice(0, Math.max(1, limit));
+  const sorted = [...byKey.values()]
+    .sort((a, b) => a.schedule.at.getTime() - b.schedule.at.getTime()
+      || String(a.extra?.flowDayEventKey || '').localeCompare(String(b.extra?.flowDayEventKey || '')))
+    .slice(0, limitCount);
+  const usedIds = new Set();
+  return sorted.map((notification) => {
+    let id = notification.id;
+    while (usedIds.has(id)) id = id >= 2_000_000_000 ? 1 : id + 1;
+    usedIds.add(id);
+    return id === notification.id ? notification : { ...notification, id };
+  });
+}
+
+export async function readReminderQueueStatus(state) {
+  if (!isNativeNotificationRuntime()) {
+    const expected = buildReminderNotifications(state).length;
+    return {
+      status: 'fallback', scheduledCount: 0, expectedCount: expected,
+      detail: expected
+        ? `${expected} upcoming reminder${expected === 1 ? '' : 's'} are monitored in-app; browsers do not keep a background notification queue, so FlowDay must remain open.`
+        : 'No upcoming reminder occurrences are currently within the scheduling window. Browser alerts require FlowDay to remain open.',
+    };
+  }
+
+  if (isAndroidNotificationRuntime()) {
+    const native = await getAndroidReminderDiagnostics();
+    if (native.available && !native.error) {
+      return {
+        status: 'scheduled',
+        scheduledCount: Number(native.scheduledCount) || 0,
+        nextAt: Number(native.nextAt) || null,
+        alertSoundValid: native.alertSoundValid !== false,
+        silenceSoundValid: native.silenceSoundValid !== false,
+      };
+    }
+  }
+
+  if (!safePluginMethod('getPending')) {
+    return { status: 'fallback', scheduledCount: 0, detail: 'The native pending-reminder queue could not be inspected.' };
+  }
+  try {
+    const pending = await LocalNotifications.getPending();
+    const reminders = (pending?.notifications || [])
+      .filter((item) => item.extra?.flowdayManaged === 'reminder');
+    const triggerTimes = reminders.map((item) => new Date(item.schedule?.at || 0).getTime())
+      .filter((time) => Number.isFinite(time) && time > 0);
+    return {
+      status: 'scheduled', scheduledCount: reminders.length,
+      nextAt: triggerTimes.length ? Math.min(...triggerTimes) : null,
+    };
+  } catch {
+    return { status: 'fallback', scheduledCount: 0, detail: 'The native pending-reminder queue could not be inspected.' };
+  }
 }
 
 async function cancelManagedGroup(group, keepIds = null) {
@@ -244,50 +340,52 @@ async function syncScheduledRemindersNow(state, { force = false } = {}) {
   if (!force && signature === lastScheduleSignature) return { status: 'scheduled', scheduled: reminders.length, unchanged: true };
 
   const android = isAndroidNotificationRuntime();
-  const taskReminders = android ? reminders.filter((item) => !!item.extra?.taskId) : [];
-  let actionBridgeActive = false;
-  let actionBridgeDetail = '';
+  let nativeBridgeActive = false;
+  let nativeBridgeDetail = '';
   if (android) {
-    const nativeResult = await syncAndroidTaskReminders(taskReminders);
-    actionBridgeActive = nativeResult.available
+    // Route every managed occurrence (task, habit/routine, and daily wake-up)
+    // through the app-owned receiver. It survives reboot/time-zone changes and
+    // can expose one consistent queue to diagnostics.
+    const nativeResult = await syncAndroidTaskReminders(reminders);
+    nativeBridgeActive = nativeResult.available
       && !nativeResult.error
-      && Number(nativeResult.scheduled) === taskReminders.length;
-    if (!actionBridgeActive) {
-      actionBridgeDetail = nativeResult.error
-        ? `Android Confirm Task actions could not be scheduled (${nativeResult.error}); using standard task reminders instead.`
+      && Number(nativeResult.scheduled) === reminders.length;
+    if (!nativeBridgeActive) {
+      nativeBridgeDetail = nativeResult.error
+        ? `Android background scheduling failed (${nativeResult.error}); using the Capacitor notification scheduler instead.`
         : nativeResult.available
-          ? `Android scheduled ${Number(nativeResult.scheduled) || 0} of ${taskReminders.length} task actions; using standard reminders instead.`
-          : 'This Android wrapper does not include the FlowDay background-action receiver; standard reminders remain available.';
+          ? `Android scheduled ${Number(nativeResult.scheduled) || 0} of ${reminders.length} reminders; using the Capacitor scheduler instead.`
+          : 'This Android wrapper does not include FlowDay background scheduling; using the Capacitor scheduler instead.';
       if (nativeResult.available) await syncAndroidTaskReminders([]);
     }
   }
 
-  // On Android, task alarms are created by FlowDay's BroadcastReceiver path so
-  // the Confirm Task action never starts the WebView. Keep wake-up alerts and
-  // non-Android notifications on Capacitor Local Notifications.
-  const localReminders = actionBridgeActive
-    ? reminders.filter((item) => !item.extra?.taskId)
-    : reminders;
   try {
-    await cancelManagedReminderNotifications(localReminders.map((item) => item.id));
-    if (localReminders.length) {
+    if (nativeBridgeActive) {
+      // Remove any older Capacitor-managed reminders left by a prior app build;
+      // native Android alarms are now the single source for these occurrences.
+      await cancelManagedReminderNotifications();
+      lastScheduleSignature = signature;
+      return { status: 'scheduled', scheduled: reminders.length };
+    }
+
+    await cancelManagedReminderNotifications(reminders.map((item) => item.id));
+    if (reminders.length) {
       if (!safePluginMethod('schedule')) throw new Error('The native notification scheduler is unavailable.');
-      await LocalNotifications.schedule({ notifications: localReminders });
+      await LocalNotifications.schedule({ notifications: reminders });
     }
     lastScheduleSignature = signature;
-    const scheduled = actionBridgeActive ? taskReminders.length + localReminders.length : localReminders.length;
     return {
-      status: actionBridgeDetail ? 'fallback' : 'scheduled',
-      scheduled,
-      detail: actionBridgeDetail || undefined,
+      status: nativeBridgeDetail ? 'fallback' : 'scheduled',
+      scheduled: reminders.length,
+      detail: nativeBridgeDetail || undefined,
     };
   } catch (error) {
     lastScheduleSignature = '';
-    const scheduled = actionBridgeActive ? taskReminders.length : 0;
     return {
       status: 'fallback',
-      scheduled,
-      detail: error?.message || 'Android could not schedule background reminders; in-app reminders remain available.',
+      scheduled: nativeBridgeActive ? reminders.length : 0,
+      detail: error?.message || 'The device could not schedule background reminders; in-app reminders remain available.',
     };
   }
 }
@@ -312,7 +410,7 @@ export async function scheduleSnoozeReminder(event, delayMs = 5 * 60_000, settin
       schedule: { at: new Date(Date.now() + Math.max(1000, delayMs)), allowWhileIdle: true },
       extra: { flowdayManaged: 'snooze', flowDayEventKey: key, taskId: event?.taskId || '' },
     };
-    if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(settings);
+    if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(settings, event?.priority || 'medium');
     await LocalNotifications.schedule({ notifications: [notification] });
     return { status: 'scheduled' };
   } catch (error) {
@@ -321,8 +419,10 @@ export async function scheduleSnoozeReminder(event, delayMs = 5 * 60_000, settin
 }
 
 export async function showSystemNotification(event) {
+  const eventPriority = event?.type === 'wake' ? 'high' : normalizePriority(event?.priority);
+  if (event?.type === 'task' && eventPriority === 'low') return false;
   const title = event?.type === 'wake' ? 'Daily Office Wake-Up' : event?.title || 'FlowDay reminder';
-  const priority = event?.type === 'task' ? ` · Priority ${priorityLabel(event?.priority)}` : '';
+  const priority = event?.type === 'task' ? ` · Priority ${priorityLabel(eventPriority)}` : '';
   const body = `${event?.category || 'Reminder'} · scheduled for ${fmtTime(event?.scheduledTime || '00:00')}${priority}`;
   try {
     if (isNativeNotificationRuntime()) {
@@ -333,14 +433,14 @@ export async function showSystemNotification(event) {
         id: notificationId(event?.key), title, body,
         extra: { flowdayManaged: 'immediate', flowDayEventKey: String(event?.key || ''), taskId: event?.taskId || '' },
       };
-      if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(event?.settings || {});
+      if (isAndroidNotificationRuntime()) notification.channelId = notificationChannelId(event?.settings || {}, eventPriority);
       else notification.sound = 'default';
       await LocalNotifications.schedule({ notifications: [notification] });
       return true;
     }
     const notificationApi = globalThis.Notification;
     if (!notificationApi || notificationApi.permission !== 'granted') return false;
-    new notificationApi(title, { body, icon: '/icon.svg', tag: String(event?.key || ''), requireInteraction: true });
+    new notificationApi(title, { body, icon: '/icon-192.png', tag: String(event?.key || ''), requireInteraction: true });
     return true;
   } catch { return false; }
 }
@@ -365,17 +465,21 @@ export async function scheduleTestAlert(settings = {}) {
       else notification.sound = 'default';
       await LocalNotifications.schedule({ notifications: [notification] });
       const exact = isAndroidNotificationRuntime() ? await readExactAlarmPermission() : { status: 'granted' };
+      const channelDiagnostics = isAndroidNotificationRuntime() ? await getAndroidReminderDiagnostics() : null;
+      const soundNote = settings.audioAlerts !== false && channelDiagnostics?.available && channelDiagnostics.alertSoundValid === false
+        ? ' The FlowDay alert WAV could not be validated; Android will use its system notification sound fallback.'
+        : '';
       return {
         status: 'scheduled',
         exact: exact.status === 'granted',
-        detail: exact.status === 'granted' ? 'Test alert scheduled for 5 seconds from now.' : 'Test alert scheduled; Android may delay it until exact-alarm access is enabled.',
+        detail: `${exact.status === 'granted' ? 'Test alert scheduled for 5 seconds from now.' : 'Test alert scheduled; Android may delay it until exact-alarm access is enabled.'}${soundNote}`,
       };
     }
 
     const notificationApi = globalThis.Notification;
     if (!notificationApi) return { status: 'fallback', detail: 'This browser does not support system notifications.' };
     globalThis.setTimeout(() => {
-      try { new notificationApi('FlowDay test alert', { body: 'Your 5-second reminder test is working.', icon: '/icon.svg', tag: 'flowday-test-alert' }); } catch { /* browser closed or permission changed */ }
+      try { new notificationApi('FlowDay test alert', { body: 'Your 5-second reminder test is working.', icon: '/icon-192.png', tag: 'flowday-test-alert' }); } catch { /* browser closed or permission changed */ }
     }, 5000);
     return { status: 'scheduled', exact: false, detail: 'Browser test alert scheduled for 5 seconds. Keep this tab open for it to appear.' };
   } catch (error) {
@@ -406,7 +510,7 @@ export async function scheduleTestConfirmAlert(settings = {}) {
       body: `Task time ${fmtTime(scheduledTime)} · Priority High · Test only`,
       scheduledTime,
       priority: 'high',
-      channelId: notificationChannelId(settings),
+      channelId: notificationChannelId(settings, 'high'),
       delayMs: 5000,
     });
     if (!result.available) {
